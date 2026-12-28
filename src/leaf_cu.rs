@@ -4410,6 +4410,7 @@ impl<'a, 'b> LeafCuReader<'a, 'b> {
         // flag is 1 and TS residual coding is enabled, `residual_ts_coding()`
         // replaces the regular `residual_coding()` walk (§8.7.4.6 then
         // bypasses the inverse transform: res[x][y] = d[x][y]).
+        let mut luma_flags = crate::residual::TbResidualFlags::default();
         if info.tu_y_coded_flag {
             let ts_present = self.tools.transform_skip_enabled
                 && (cb_w as u32) <= self.tools.max_ts_size
@@ -4433,15 +4434,16 @@ impl<'a, 'b> LeafCuReader<'a, 'b> {
                     self.tools.rc_opts.log2_transform_range,
                 )?
             } else {
-                decode_tb_coefficients_opts(
+                let (levels, flags) = decode_tb_coefficients_opts(
                     self.dec,
                     &mut self.ctxs.residual,
                     cb_w,
                     cb_h,
                     0,
                     self.tools.rc_opts,
-                )?
-                .0
+                )?;
+                luma_flags = flags;
+                levels
             };
             let mut lx = 0u32;
             let mut ly = 0u32;
@@ -4466,7 +4468,9 @@ impl<'a, 'b> LeafCuReader<'a, 'b> {
             sub_h,
             chroma_available,
         )?;
-        Ok(())
+        // §7.3.11.5: the index follows the complete transform tree, but
+        // only significant *luma* coefficients determine its presence.
+        self.read_mts_idx(info, &luma_flags)
     }
 
     /// Decode the chroma residual coefficient blocks for an inter CU,
@@ -4867,8 +4871,7 @@ impl<'a, 'b> LeafCuReader<'a, 'b> {
     /// §7.3.11.5 `mts_idx` read. Present only when:
     ///
     /// * `lfnst_idx == 0`,
-    /// * the luma TB is **not** transform-skipped (this single-TB intra
-    ///   path never transform-skips, so the flag is always 0 here),
+    /// * the luma TB is **not** transform-skipped,
     /// * `Max(cbWidth, cbHeight) <= 32`,
     /// * `IntraSubPartitionsSplitType == ISP_NO_SPLIT`,
     /// * `cu_sbt_flag == 0`,
@@ -4893,6 +4896,7 @@ impl<'a, 'b> LeafCuReader<'a, 'b> {
             return Ok(());
         }
         if info.lfnst_idx != 0
+            || info.transform_skip_luma
             || info.isp_split != IspSplitType::NoSplit
             || info.cu_sbt_flag
             || info.cb_width.max(info.cb_height) > 32
@@ -4912,10 +4916,8 @@ impl<'a, 'b> LeafCuReader<'a, 'b> {
         if !explicit_for_mode {
             return Ok(());
         }
-        // TR(cMax=4): up to four ctx-coded bins. The unary prefix stops
-        // at the first 0 bin or after cMax bins; since cMax == cRiceParam
-        // boundary == cMax here the whole value is the truncated-unary
-        // prefix (no suffix when cMax is a power-of-two-minus boundary).
+        // TR(cMax=4, cRiceParam=0) has no suffix. Stop at the first
+        // zero or after four ones without reading a terminating zero.
         let off = (self.ctxs.init_type as usize) * 4;
         let n = self.ctxs.mts_idx.len() - 1;
         let mut value: u8 = 0;
@@ -6092,6 +6094,13 @@ mod tests {
                 ..LeafCuInfo::default()
             };
             let mut reader = LeafCuReader::new(&mut dec, &mut ctxs, tools);
+            // A skipped luma transform consumes no MTS bins even when
+            // sh_ts_residual_coding_disabled_flag selected regular coding
+            // and its significant coefficients would otherwise qualify.
+            info.transform_skip_luma = true;
+            reader.read_mts_idx(&mut info, &open).unwrap();
+            assert_eq!(info.mts_idx, 0);
+            info.transform_skip_luma = false;
             reader.read_mts_idx(&mut info, &open).unwrap();
             assert_eq!(info.mts_idx, expected, "round-trip mts_idx {expected}");
         }

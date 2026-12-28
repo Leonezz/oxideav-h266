@@ -8120,7 +8120,9 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
                     offset += tlen;
                 }
             } else {
-                self.add_inter_residual_plane(
+                let (tr_h, tr_v) = crate::transform::mts_idx_to_tr_types(info.mts_idx)
+                    .ok_or_else(|| Error::invalid("h266 CTU walker: invalid inter mts_idx"))?;
+                self.add_inter_residual_plane_tr(
                     /*c_idx=*/ 0,
                     cu.cu.x as usize,
                     cu.cu.y as usize,
@@ -8129,6 +8131,8 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
                     &residual.luma_levels,
                     cu_qp_delta,
                     bit_depth,
+                    tr_h,
+                    tr_v,
                     info.transform_skip_luma,
                     /*cu_chroma_qp_offset=*/ 0,
                     /*lmcs_chroma_var_scale=*/ None,
@@ -10971,8 +10975,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
     /// `levels` is the §7.3.11.10 coefficient-level array (scan-order
     /// already de-scanned into a row-major `n_tb_w × n_tb_h` grid by
     /// the residual reader). The dequant (§8.7.3) + inverse 2-D DCT-II
-    /// (§8.7.4, the `mts_idx == 0` regular path — explicit MTS / SBT /
-    /// transform-skip are out of scope for this single-TB inter path)
+    /// (§8.7.4, bypassed for transform skip)
     /// produce `resSamples`, and §8.7.5.1 forms `recSamples =
     /// Clip1(predSamples + resSamples)` in place. Chroma uses the same
     /// flat-list dequant; `c_idx ∈ {1, 2}` selects the destination
@@ -11018,9 +11021,8 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
     }
 
     /// As [`Self::add_inter_residual_plane`] but with caller-selected
-    /// horizontal / vertical inverse-transform kernels. The SBT path
-    /// (§8.7.4.1 Table 40) passes DST-VII / DCT-VIII; the regular path
-    /// passes DCT-II × DCT-II.
+    /// horizontal / vertical inverse-transform kernels. Luma uses
+    /// Table 39 for explicit MTS and Table 40 for SBT (§8.7.4.1).
     #[allow(clippy::too_many_arguments)]
     fn add_inter_residual_plane_tr(
         &self,
@@ -11089,8 +11091,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         // §8.7.4.6 — when transform_skip_flag is 1 the dequantised array is
         // the residual sample array directly (res[x][y] = d[x][y]); the
         // separable inverse transform is bypassed. Otherwise run the
-        // §8.7.4.1 kernel (DCT-II for the regular path, Table-40 DST-VII /
-        // DCT-VIII for SBT).
+        // §8.7.4.1 kernel pair selected by the caller.
         let mut res = if transform_skip {
             d
         } else {
@@ -18642,6 +18643,15 @@ mod tests {
         // P pictures. With MaxTsSize=16 no CB has a BDPCM flag.
         check_vtm_hashes(include_bytes!("../tests/data/vtm-dual-tb32-bdpcm-v.vvc"), 3);
         check_vtm_hashes(include_bytes!("../tests/data/vtm-dual-tb32-ts16.vvc"), 1);
+    }
+
+    #[test]
+    fn explicit_inter_mts_matches_vtm() {
+        // VTM 24.0, 64x64 synthetic checkerboard with an increasing
+        // sinusoidal residual. Low-delay P, QP 24, MTS=2, SBT=SAO=ALF=0.
+        // The first P picture uses two 32x64 CUs (no index). The next
+        // picture starts with an 8x8 inter CU using DST-VII on both axes.
+        check_vtm_hashes(include_bytes!("../tests/data/vtm-mts-inter.vvc"), 3);
     }
 
     #[test]
