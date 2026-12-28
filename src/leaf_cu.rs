@@ -27,11 +27,8 @@
 //! * `intra_chroma_pred_mode` — Table 130 binarisation (ctx bin 0 +
 //!   two bypass bins). Mapped to `IntraPredModeC` via Table 20 in the
 //!   caller's derivation step.
-//!
-//! Out of scope (still returns `Error::Unsupported` one layer up):
-//!
 //! * PLT CUs — palette coding (`pred_mode_plt_flag` / palette_coding()).
-//! * ACT — `cu_act_enabled_flag` colour-space conversion.
+//! * ACT — single-tree colour-space selection and chroma-mode inference.
 //!
 //! The module is intentionally "parse + derive, don't reconstruct" —
 //! [`LeafCuInfo`] captures everything a follow-up round needs to build
@@ -623,6 +620,8 @@ pub struct CuToolFlags {
 /// `tu_y_coded_flag == 0` and chroma CBFs are 0).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LeafCuInfo {
+    /// H.266 §7.3.11.5, residuals use the alternative colour space.
+    pub cu_act_enabled_flag: bool,
     /// r443 — the §7.3.11.4 `treeType` this CU was parsed under.
     /// `SingleTree` for the historical walk; `DualTreeLuma` /
     /// `DualTreeChroma` inside a §7.3.11.4 local dual tree (SCIPU —
@@ -812,6 +811,7 @@ impl Default for LeafCuInfo {
                 },
                 non_merge: crate::inter::NonMergeInterData::default(),
             },
+            cu_act_enabled_flag: false,
             cu_sbt_flag: false,
             cu_sbt_quad_flag: false,
             cu_sbt_horizontal_flag: false,
@@ -929,6 +929,8 @@ pub const INTRA_T_CCLM: u32 = 83;
 /// storage / synchronization processes.
 #[derive(Clone)]
 pub struct LeafCuCtxs {
+    /// Table 68, shared by intra and coded inter/IBC CUs.
+    pub cu_act_enabled_flag: Vec<ContextModel>,
     pub intra_bdpcm_luma_flag: Vec<ContextModel>,
     pub intra_bdpcm_luma_dir_flag: Vec<ContextModel>,
     pub intra_bdpcm_chroma_flag: Vec<ContextModel>,
@@ -1219,6 +1221,7 @@ impl LeafCuCtxs {
             amvr_flag: init_contexts(SyntaxCtx::AmvrFlag, slice_qp_y),
             amvr_precision_idx: init_contexts(SyntaxCtx::AmvrPrecisionIdx, slice_qp_y),
             lfnst_idx: init_contexts(SyntaxCtx::LfnstIdx, slice_qp_y),
+            cu_act_enabled_flag: init_contexts(SyntaxCtx::CuActEnabledFlag, slice_qp_y),
             mts_idx: init_contexts(SyntaxCtx::MtsIdx, slice_qp_y),
             palette: crate::palette::PaletteCtxs::init(slice_qp_y, init_type),
             init_type,
@@ -1678,13 +1681,7 @@ impl<'a, 'b> LeafCuReader<'a, 'b> {
             }
         }
 
-        // cu_act_enabled_flag: only present when sps_act_enabled_flag &&
-        // treeType == SINGLE_TREE. We gate it similarly.
-        if self.tools.act {
-            return Err(Error::unsupported(
-                "h266 leaf CU: ACT (sps_act_enabled_flag) not supported",
-            ));
-        }
+        self.read_act(info)?;
 
         // intra_bdpcm_luma_flag gate: spec condition is
         // "cbWidth <= MaxTsSize && cbHeight <= MaxTsSize".
@@ -1793,6 +1790,7 @@ impl<'a, 'b> LeafCuReader<'a, 'b> {
         //   cbWidth <= MaxTbSizeY && cbHeight <= MaxTbSizeY &&
         //   (cbWidth * cbHeight) > (MinTbSizeY * MinTbSizeY).
         let isp_gate = self.tools.isp
+            && !info.cu_act_enabled_flag
             && info.intra_luma_ref_idx == 0
             && info.cb_width <= self.tools.max_tb_size_y
             && info.cb_height <= self.tools.max_tb_size_y
@@ -4233,11 +4231,10 @@ impl<'a, 'b> LeafCuReader<'a, 'b> {
     ) -> Result<()> {
         let cb_w = info.cb_width as usize;
         let cb_h = info.cb_height as usize;
-        // r443 — §7.3.11.9 multi-TB tiling: a CB exceeding MaxTbSizeY
-        // splits into ≤MaxTbSizeY transform units (vertical-first
-        // halving of the longer oversized dimension), each with its
-        // own §7.3.11.10 CBF / joint-CbCr / residual reads.
+        // §7.3.11.5 — oversized CUs carry no SBT syntax. The ACT
+        // decision still precedes the first TU and applies to all of them.
         if info.cb_width > self.tools.max_tb_size_y || info.cb_height > self.tools.max_tb_size_y {
+            self.read_act(info)?;
             return self.decode_transform_tree_tiled(info, residual, self.tree);
         }
         // r449 — §7.3.11.5 SBT flags: read for a coded MODE_INTER CU
@@ -4297,6 +4294,7 @@ impl<'a, 'b> LeafCuReader<'a, 'b> {
                 }
             }
         }
+        self.read_act(info)?;
         if info.cu_sbt_flag {
             return self.decode_inter_transform_unit_sbt(info, residual);
         }
@@ -4646,16 +4644,17 @@ impl<'a, 'b> LeafCuReader<'a, 'b> {
                 info.tu_cb_coded_flag,
             )?;
         }
-        // Luma CBF: always read in the intra path (per §7.3.11.10 the
-        // condition simplifies to true when pred_mode == INTRA, ISP is
-        // NO_SPLIT, SBT is off and ACT is off).
-        info.tu_y_coded_flag = read_tu_y_coded_flag(
-            self.dec,
-            &mut self.ctxs.residual,
-            /*bdpcm_y=*/ info.intra_bdpcm_luma,
-            /*isp_split=*/ info.isp_split != IspSplitType::NoSplit,
-            /*prev_tu_cbf_y=*/ false,
-        )?;
+        // §7.3.11.10 — an unsplit ACT CU with both chroma CBFs
+        // clear infers luma CBF. Reading a bin here shifts all levels.
+        info.tu_y_coded_flag =
+            (info.cu_act_enabled_flag && !info.tu_cb_coded_flag && !info.tu_cr_coded_flag)
+                || read_tu_y_coded_flag(
+                    self.dec,
+                    &mut self.ctxs.residual,
+                    /*bdpcm_y=*/ info.intra_bdpcm_luma,
+                    /*isp_split=*/ info.isp_split != IspSplitType::NoSplit,
+                    /*prev_tu_cbf_y=*/ false,
+                )?;
 
         // cu_qp_delta_abs + sign (spec gates on CB > 64 || any CBF + enable).
         let any_cbf = info.tu_y_coded_flag || info.tu_cb_coded_flag || info.tu_cr_coded_flag;
@@ -5306,7 +5305,30 @@ impl<'a, 'b> LeafCuReader<'a, 'b> {
         Ok(())
     }
 
+    // §7.3.11.5. Call after the palette decision for intra, after
+    // SBT for coded inter, and immediately before the TU tree for IBC.
+    fn read_act(&mut self, info: &mut LeafCuInfo) -> Result<()> {
+        info.cu_act_enabled_flag = if self.tools.act && self.tree == TreeType::SingleTree {
+            let ctx = self
+                .ctxs
+                .cu_act_enabled_flag
+                .get_mut(self.ctxs.init_type as usize)
+                .ok_or_else(|| Error::invalid("h266 ACT: invalid CABAC initType"))?;
+            self.dec.decode_decision(ctx)? != 0
+        } else {
+            false
+        };
+        Ok(())
+    }
+
     fn derive_chroma(&mut self, info: &mut LeafCuInfo) {
+        if info.cu_act_enabled_flag {
+            // §8.4.3, including the direct 4:4:4 MIP case. No chroma
+            // BDPCM, CCLM or mode bins are present.
+            info.intra_pred_mode_c = info.intra_pred_mode_y;
+            info.mip_chroma_direct = info.intra_mip_flag;
+            return;
+        }
         if self.tools.chroma_format_idc == 0 {
             info.intra_pred_mode_c = 0;
             return;
@@ -6040,6 +6062,40 @@ mod tests {
     /// when the gate is closed (`sps_mts_enabled_flag == 0`,
     /// `sps_explicit_mts_intra_enabled_flag == 0`, or the MTS DC-only /
     /// zero-out flags forbid it).
+    #[test]
+    fn act_context_obeys_single_tree_and_preserves_following_bins() {
+        for it in 0..3 {
+            let mut enc = crate::cabac_enc::ArithEncoder::new();
+            let mut ctx = init_contexts(SyntaxCtx::CuActEnabledFlag, 26);
+            for bit in [1, 0, 0, 1, 1, 1, 0, 1] {
+                enc.encode_decision(&mut ctx[it], bit).unwrap();
+            }
+            enc.encode_terminate(1).unwrap();
+            let mut bytes = enc.finish();
+            bytes.extend_from_slice(&[0; 4]);
+            let mut dec = ArithDecoder::new(&bytes).unwrap();
+            let mut ctxs = LeafCuCtxs::init_with_init_type(26, it as u8);
+            let tools = CuToolFlags {
+                act: true,
+                chroma_format_idc: 3,
+                ..CuToolFlags::default()
+            };
+            let mut reader = LeafCuReader::new(&mut dec, &mut ctxs, tools);
+            let mut info = LeafCuInfo::default();
+            for bit in [true, false, false, true, true, true, false, true] {
+                for tree in [TreeType::DualTreeLuma, TreeType::DualTreeChroma] {
+                    reader.tree = tree;
+                    reader.read_act(&mut info).unwrap();
+                    assert!(!info.cu_act_enabled_flag);
+                }
+                reader.tree = TreeType::SingleTree;
+                reader.read_act(&mut info).unwrap();
+                assert_eq!(info.cu_act_enabled_flag, bit);
+            }
+            assert_eq!(dec.decode_terminate().unwrap(), 1);
+        }
+    }
+
     #[test]
     fn mts_idx_parse_round_trip_and_gating() {
         use crate::cabac_enc::ArithEncoder;

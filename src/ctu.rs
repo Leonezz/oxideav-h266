@@ -755,6 +755,11 @@ pub(crate) fn lmcs_scale_chroma_residuals(res: &mut [i32], var_scale: u32, bit_d
     }
 }
 
+enum ChromaSignal<'a> {
+    Coefficients(&'a [i32], Option<u32>),
+    Converted(Vec<i32>),
+}
+
 /// Top-level CTU walker.
 ///
 /// A `CtuWalker` is constructed from a parsed SPS/PPS/slice-header
@@ -1737,11 +1742,9 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
     /// `sh_explicit_scaling_list_used_flag == 0`, transform-skip TBs
     /// (eq. condition 2), LFNST-coded TBs under
     /// `sps_scaling_matrix_for_lfnst_disabled_flag`, the
-    /// alternative-colour-space arm (which with `cu_act_enabled_flag`
-    /// pinned 0 collapses to `sps_scaling_matrix_for_alternative_
-    /// colour_space_disabled_flag && !sps_scaling_matrix_designated_
-    /// colour_space_flag`), or a `(predMode, cIdx, size)` triple
-    /// outside Table 38.
+    /// alternative colour space selected for flat scaling, or a
+    /// `(predMode, cIdx, size)` triple outside Table 38.
+    #[allow(clippy::too_many_arguments)]
     fn scaling_m_for_tb(
         &self,
         pred_mode: PredModeKind,
@@ -1750,6 +1753,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         n_tb_h: u32,
         transform_skip: bool,
         apply_lfnst: bool,
+        act: bool,
     ) -> Result<Option<Vec<u32>>> {
         if !self.sh.sh_explicit_scaling_list_used_flag || transform_skip {
             return Ok(None);
@@ -1762,7 +1766,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             return Ok(None);
         }
         if tf.scaling_matrix_for_alternative_colour_space_disabled_flag
-            && !tf.scaling_matrix_designated_colour_space_flag
+            && tf.scaling_matrix_designated_colour_space_flag == act
         {
             return Ok(None);
         }
@@ -1793,7 +1797,19 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         pred_mode: PredModeKind,
         c_idx: u32,
         apply_lfnst: bool,
+        act: bool,
     ) -> Result<Vec<i32>> {
+        // §8.7.3, equations 1133–1144. Chroma mapping precedes ACT,
+        // and the dequantiser applies the transform-skip floor last.
+        let mut params = *params;
+        if act {
+            params.qp += match c_idx {
+                0 => -5,
+                1 => 1,
+                2 => 3,
+                _ => return Err(Error::invalid("h266 ACT: invalid component")),
+            };
+        }
         match self.scaling_m_for_tb(
             pred_mode,
             c_idx,
@@ -1801,9 +1817,10 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             params.n_tb_h,
             params.transform_skip,
             apply_lfnst,
+            act,
         )? {
-            Some(m) => dequantize_tb_with_scaling_list(levels, &m, params),
-            None => dequantize_tb_flat(levels, params),
+            Some(m) => dequantize_tb_with_scaling_list(levels, &m, &params),
+            None => dequantize_tb_flat(levels, &params),
         }
     }
 
@@ -2525,14 +2542,12 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         (qp_a + qp_b + 1) >> 1
     }
 
-    /// r418 — commit a CU's derived `QpY` into the per-4x4 map (the
-    /// §8.7.1 qPY_A / qPY_B source for later QGs).
-    /// r440 — §8.8.3.6.4 per-component chroma deblock QPs for a CU's
-    /// [`DeblockCu`] record: `[QpCb, QpCr, QpCbCr]` in the eq. 1343
+    /// §8.7.1 and §8.8.3.6.4, before the bit-depth and ACT offsets.
+    /// Both residual scaling and deblocking use the same mapped
     /// `Qp′X − QpBdOffset` domain — the ChromaQpTable-mapped `qp_y`
     /// plus the §8.7.1 eqs. 1147 / 1148 PPS / SH / CU additive offsets
     /// (per-component lists for Cb / Cr, the joint list for CbCr).
-    fn deblock_chroma_qps(&self, qp_y: i32, cu_offset_flag: bool, cu_offset_idx: u32) -> [i32; 3] {
+    fn chroma_qps(&self, qp_y: i32, cu_offset_flag: bool, cu_offset_idx: u32) -> [i32; 3] {
         let mut out = [0i32; 3];
         for c_idx in 1u32..=2 {
             let cu_off = cu_chroma_qp_offset(
@@ -2570,6 +2585,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         out
     }
 
+    /// Commit a CU's QpY for later quantisation groups.
     fn commit_qp_y(&mut self, x0: u32, y0: u32, w: u32, h: u32, qp_y: i32) {
         let x1 = ((x0 + w).div_ceil(4)).min(self.intra_grid_w);
         let y1 = ((y0 + h).div_ceil(4)).min(self.intra_grid_h);
@@ -5351,6 +5367,46 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         Ok((cus, infos, residuals, mtt_log))
     }
 
+    // §7.3.11.9 — tile-specific CBF, joint mode and coefficient arrays.
+    // Both intra prediction and ACT must visit exactly this footprint.
+    fn transform_tile(
+        cu: &CtuCu,
+        info: &LeafCuInfo,
+        tu: &crate::leaf_cu::InterTu,
+    ) -> (CtuCu, LeafCuInfo, LeafCuResidual) {
+        let tile_cu = CtuCu {
+            ctu_addr_rs: cu.ctu_addr_rs,
+            cu: Cu {
+                x: cu.cu.x + tu.x,
+                y: cu.cu.y + tu.y,
+                w: tu.w,
+                h: tu.h,
+                cqt_depth: cu.cu.cqt_depth,
+                mtt_depth: cu.cu.mtt_depth,
+            },
+        };
+        let mut tile_info = *info;
+        tile_info.cb_width = tu.w;
+        tile_info.cb_height = tu.h;
+        tile_info.tu_y_coded_flag = tu.tu_y_coded;
+        tile_info.tu_cb_coded_flag = tu.tu_cb_coded;
+        tile_info.tu_cr_coded_flag = tu.tu_cr_coded;
+        tile_info.tu_joint_cbcr_residual_flag = tu.joint_cbcr;
+        tile_info.tu_c_res_mode = tu.tu_c_res_mode;
+        tile_info.transform_skip_luma = tu.transform_skip_luma;
+        tile_info.transform_skip_cb = tu.transform_skip_cb;
+        tile_info.transform_skip_cr = tu.transform_skip_cr;
+        tile_info.lfnst_idx = 0;
+        tile_info.mts_idx = 0;
+        let tile_res = LeafCuResidual {
+            luma_levels: tu.luma_levels.clone(),
+            cb_levels: tu.cb_levels.clone(),
+            cr_levels: tu.cr_levels.clone(),
+            ..LeafCuResidual::default()
+        };
+        (tile_cu, tile_info, tile_res)
+    }
+
     /// §§7.3.11.9, 8.4.5.1 (248)–(250). Reconstruct each transform
     /// block in syntax order at its own dimensions. The coding block
     /// supplies the intra mode and QP, each TU supplies its own coded
@@ -5373,36 +5429,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             )));
         }
         for tu in &residual.inter_tus {
-            let tile_cu = CtuCu {
-                ctu_addr_rs: cu.ctu_addr_rs,
-                cu: Cu {
-                    x: cu.cu.x + tu.x,
-                    y: cu.cu.y + tu.y,
-                    w: tu.w,
-                    h: tu.h,
-                    cqt_depth: cu.cu.cqt_depth,
-                    mtt_depth: cu.cu.mtt_depth,
-                },
-            };
-            let mut tile_info = *info;
-            tile_info.cb_width = tu.w;
-            tile_info.cb_height = tu.h;
-            tile_info.tu_y_coded_flag = tu.tu_y_coded;
-            tile_info.tu_cb_coded_flag = tu.tu_cb_coded;
-            tile_info.tu_cr_coded_flag = tu.tu_cr_coded;
-            tile_info.tu_joint_cbcr_residual_flag = tu.joint_cbcr;
-            tile_info.tu_c_res_mode = tu.tu_c_res_mode;
-            tile_info.transform_skip_luma = tu.transform_skip_luma;
-            tile_info.transform_skip_cb = tu.transform_skip_cb;
-            tile_info.transform_skip_cr = tu.transform_skip_cr;
-            tile_info.lfnst_idx = 0;
-            tile_info.mts_idx = 0;
-            let tile_res = LeafCuResidual {
-                luma_levels: tu.luma_levels.clone(),
-                cb_levels: tu.cb_levels.clone(),
-                cr_levels: tu.cr_levels.clone(),
-                ..LeafCuResidual::default()
-            };
+            let (tile_cu, tile_info, tile_res) = Self::transform_tile(cu, info, tu);
             if tree == TreeType::DualTreeChroma {
                 // The chroma-only reconstruction already marks both
                 // reconstructed planes without touching luma.
@@ -5490,48 +5517,31 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             // §8.7.2 joint Cb-Cr: write both predictions (zero
             // residual), then derive + add both residuals from the
             // single coded TB.
-            self.reconstruct_chroma_plane_lfnst(
-                /*c_idx=*/ 1,
-                cu,
-                info,
-                &[],
-                false,
-                bit_depth,
-                out,
-                lfnst_pm,
-            )?;
-            self.reconstruct_chroma_plane_lfnst(
-                /*c_idx=*/ 2,
-                cu,
-                info,
-                &[],
-                false,
-                bit_depth,
-                out,
-                lfnst_pm,
-            )?;
+            for c_idx in [1, 2] {
+                self.predict_chroma(
+                    c_idx,
+                    cu,
+                    info,
+                    ChromaSignal::Coefficients(&[], lfnst_pm),
+                    bit_depth,
+                    out,
+                )?;
+            }
             self.add_intra_joint_cbcr_residual(cu, info, residual, bit_depth, lfnst_pm, out)?;
         } else {
-            self.reconstruct_chroma_plane_lfnst(
-                /*c_idx=*/ 1,
-                cu,
-                info,
-                &residual.cb_levels,
-                info.tu_cb_coded_flag,
-                bit_depth,
-                out,
-                lfnst_pm,
-            )?;
-            self.reconstruct_chroma_plane_lfnst(
-                /*c_idx=*/ 2,
-                cu,
-                info,
-                &residual.cr_levels,
-                info.tu_cr_coded_flag,
-                bit_depth,
-                out,
-                lfnst_pm,
-            )?;
+            for (c_idx, levels, coded) in [
+                (1, residual.cb_levels.as_slice(), info.tu_cb_coded_flag),
+                (2, residual.cr_levels.as_slice(), info.tu_cr_coded_flag),
+            ] {
+                self.predict_chroma(
+                    c_idx,
+                    cu,
+                    info,
+                    ChromaSignal::Coefficients(if coded { levels } else { &[] }, lfnst_pm),
+                    bit_depth,
+                    out,
+                )?;
+            }
         }
         // §8.7.5.1 eq. 1212 — chroma-tree CUs mark the chroma planes.
         let (sw, sh) = self.sub_wh();
@@ -5558,7 +5568,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             tu_cr_coded: info.tu_cr_coded_flag,
             bdpcm_luma: false,
             bdpcm_chroma: info.intra_bdpcm_chroma,
-            qp_c: self.deblock_chroma_qps(
+            qp_c: self.chroma_qps(
                 qp_y.clamp(0, 63),
                 info.cu_chroma_qp_offset_flag,
                 info.cu_chroma_qp_offset_idx,
@@ -5695,7 +5705,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
                 tu_cr_coded: false,
                 bdpcm_luma: false,
                 bdpcm_chroma: false,
-                qp_c: self.deblock_chroma_qps(
+                qp_c: self.chroma_qps(
                     qp_y.clamp(0, 63),
                     info.cu_chroma_qp_offset_flag,
                     info.cu_chroma_qp_offset_idx,
@@ -5727,7 +5737,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             tu_cr_coded: false,
             bdpcm_luma: false,
             bdpcm_chroma: false,
-            qp_c: self.deblock_chroma_qps(
+            qp_c: self.chroma_qps(
                 qp_y.clamp(0, 63),
                 info.cu_chroma_qp_offset_flag,
                 info.cu_chroma_qp_offset_idx,
@@ -5910,6 +5920,19 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         out: &mut PictureBuffer,
         tree: TreeType,
     ) -> Result<()> {
+        if info.cu_act_enabled_flag {
+            if !self.sps.tool_flags.act_enabled_flag
+                || tree != TreeType::SingleTree
+                || !matches!(cu.cu.w, 4 | 8 | 16 | 32 | 64 | 128)
+                || !matches!(cu.cu.h, 4 | 8 | 16 | 32 | 64 | 128)
+                || self.sps.sps_chroma_format_idc != 3
+                || info.cb_width != cu.cu.w
+                || info.cb_height != cu.cu.h
+                || info.isp_split != crate::leaf_cu::IspSplitType::NoSplit
+            {
+                return Err(Error::invalid("h266 ACT: inconsistent CU geometry or tree"));
+            }
+        }
         if dbg_cu_enabled() {
             eprintln!(
                 "CU {:?} ({},{}) {}x{} pred={:?} modeY={} mip={} isp={:?} lfnst={} mts={} cbf_y={} cbf_cb={} cbf_cr={} jc={} qpd={} bdpcm={} ts={} sbt={}/{}/{}/{}",
@@ -6026,7 +6049,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
                 tu_cr_coded: info.tu_cr_coded_flag,
                 bdpcm_luma: info.intra_bdpcm_luma,
                 bdpcm_chroma: info.intra_bdpcm_chroma,
-                qp_c: self.deblock_chroma_qps(
+                qp_c: self.chroma_qps(
                     qp_y.clamp(0, 63),
                     info.cu_chroma_qp_offset_flag,
                     info.cu_chroma_qp_offset_idx,
@@ -6137,121 +6160,122 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         // 3. Dequantise + 4. inverse 2D transform when there is a coded
         // luma TB. Otherwise skip straight to reconstruction (residual
         // is implicitly zero, eq. 1426 still applies).
-        let residual_samples: Vec<i32> = if info.tu_y_coded_flag && !residual.luma_levels.is_empty()
-        {
-            // §8.7.1 — the dequant consumes Qp′Y = QpY + QpBdOffset
-            // (the eq. 1141 / 1144 clip lives inside the dequant).
-            let qp = self.cabac.slice_qp_y.0
-                + info.cu_qp_delta_val
-                + 6 * self.sps.sps_bitdepth_minus8 as i32;
-            // BDPCM forces transform-skip and the eq. 1153 / 1154
-            // accumulation pass; the inverse transform is bypassed
-            // (the dz post-accumulation IS the residual). A plain
-            // (non-BDPCM) transform_skip_flag == 1 also skips the inverse
-            // transform (§8.7.4.6: res[x][y] = d[x][y]) but without the
-            // BDPCM accumulation pass.
-            let transform_skip = info.intra_bdpcm_luma || info.transform_skip_luma;
-            let log2_tr_range = self.log2_transform_range();
-            let params = DequantParams {
-                bit_depth,
-                log2_transform_range: log2_tr_range,
-                n_tb_w: n_tb_w as u32,
-                n_tb_h: n_tb_h as u32,
-                qp,
-                qp_prime_ts_min: 4 + 6 * self.sps.tool_flags.min_qp_prime_ts as i32,
-                dep_quant: self.sh.sh_dep_quant_used_flag,
-                transform_skip,
-                bdpcm: info.intra_bdpcm_luma,
-                bdpcm_dir: info.intra_bdpcm_luma_dir,
-            };
-            let mut d = self.dequantize_tb(
-                &residual.luma_levels,
-                &params,
-                PredModeKind::Intra,
-                0,
-                /*apply_lfnst=*/ info.lfnst_idx > 0 && !transform_skip,
-            )?;
-            // §8.7.4.1 inverse LFNST — when lfnst_idx > 0 the dequantised
-            // coefficients are passed through the secondary non-separable
-            // transform before the regular separable inverse transform.
-            // ApplyLfnstFlag[0] == (lfnst_idx > 0) on this luma path
-            // (§8.7.4.1 eq. 179). LFNST is mutually exclusive with
-            // transform-skip (the lfnst_idx parse is gated on
-            // transform_skip_flag == 0), so it never fires when
-            // `transform_skip` is set.
-            if info.lfnst_idx > 0 && !transform_skip {
-                // The §8.4.5.2.7 wide-angle remap (for non-square TBs) is
-                // now applied inside `apply_inverse_lfnst` from the TB
-                // dimensions, so both square and non-square intra TBs run
-                // through the inverse LFNST.
-                // CoeffMin / CoeffMax for the active Log2TransformRange.
-                let max_c = (1i32 << log2_tr_range) - 1;
-                crate::lfnst::apply_inverse_lfnst(
-                    &mut d,
-                    n_tb_w,
-                    n_tb_h,
-                    info.intra_pred_mode_y as i32,
-                    info.lfnst_idx,
-                    -(max_c + 1),
-                    max_c,
-                )?;
-            }
-            if transform_skip {
-                // Transform-skip (BDPCM or plain transform_skip_flag):
-                // the dequantised d[] is the residual sample array
-                // directly (§8.7.4.6 — when transform_skip_flag is 1,
-                // res[x][y] = d[x][y] >> 0). The BDPCM accumulation pass
-                // (eq. 1153/1154) is folded inside `dequantize_tb_flat`
-                // when `bdpcm` is set.
-                d
-            } else {
-                // §8.7.4.1 horizontal / vertical transform kernel
-                // selection. Implicit MTS substitutes DST-VII for small
-                // (4..16) intra TBs when `sps_mts_enabled_flag == 1 &&
-                // sps_explicit_mts_intra_enabled_flag == 0 && lfnst_idx
-                // == 0 && !MIP`; explicit MTS picks the Table-39 pair from
-                // `mts_idx`. `lfnst_idx != 0` keeps the primary transform
-                // at DCT-II (mts_idx inferred 0).
-                let (tr_h, tr_v) = crate::transform::intra_luma_tr_types(
-                    tools.mts_enabled,
-                    tools.explicit_mts_intra_enabled,
-                    info.mts_idx,
-                    info.lfnst_idx,
-                    info.intra_mip_flag,
-                    n_tb_w as u32,
-                    n_tb_h as u32,
-                );
-                // §8.7.4.1 non-zero coefficient extent. When the inverse
-                // LFNST is active (ApplyLfnstFlag[0]) the secondary
-                // transform leaves only a small low-frequency corner, so
-                // eqs. 1169 / 1170 cap nonZeroW / nonZeroH at 4 (a 4-wide
-                // or 4-tall TB) or 8 otherwise. Otherwise eqs. 1171 / 1172
-                // apply: a DST-VII / DCT-VIII direction caps the non-zero
-                // extent at 16, DCT-II at 32.
-                let (non_zero_w, non_zero_h) = if info.lfnst_idx > 0 {
-                    let nz = if n_tb_w == 4 || n_tb_h == 4 { 4 } else { 8 };
-                    (n_tb_w.min(nz), n_tb_h.min(nz))
-                } else {
-                    (
-                        n_tb_w.min(if tr_h != TrType::DctII { 16 } else { 32 }),
-                        n_tb_h.min(if tr_v != TrType::DctII { 16 } else { 32 }),
-                    )
-                };
-                inverse_transform_2d(
-                    n_tb_w,
-                    n_tb_h,
-                    non_zero_w,
-                    non_zero_h,
-                    tr_h,
-                    tr_v,
-                    &d,
+        let mut residual_samples: Vec<i32> =
+            if info.tu_y_coded_flag && !residual.luma_levels.is_empty() {
+                // §8.7.1 — the dequant consumes Qp′Y = QpY + QpBdOffset
+                // (the eq. 1141 / 1144 clip lives inside the dequant).
+                let qp = self.cabac.slice_qp_y.0
+                    + info.cu_qp_delta_val
+                    + 6 * self.sps.sps_bitdepth_minus8 as i32;
+                // BDPCM forces transform-skip and the eq. 1153 / 1154
+                // accumulation pass; the inverse transform is bypassed
+                // (the dz post-accumulation IS the residual). A plain
+                // (non-BDPCM) transform_skip_flag == 1 also skips the inverse
+                // transform (§8.7.4.6: res[x][y] = d[x][y]) but without the
+                // BDPCM accumulation pass.
+                let transform_skip = info.intra_bdpcm_luma || info.transform_skip_luma;
+                let log2_tr_range = self.log2_transform_range();
+                let params = DequantParams {
                     bit_depth,
-                    log2_tr_range,
-                )?
-            }
-        } else {
-            vec![0i32; n_tb_w * n_tb_h]
-        };
+                    log2_transform_range: log2_tr_range,
+                    n_tb_w: n_tb_w as u32,
+                    n_tb_h: n_tb_h as u32,
+                    qp,
+                    qp_prime_ts_min: 4 + 6 * self.sps.tool_flags.min_qp_prime_ts as i32,
+                    dep_quant: self.sh.sh_dep_quant_used_flag,
+                    transform_skip,
+                    bdpcm: info.intra_bdpcm_luma,
+                    bdpcm_dir: info.intra_bdpcm_luma_dir,
+                };
+                let mut d = self.dequantize_tb(
+                    &residual.luma_levels,
+                    &params,
+                    PredModeKind::Intra,
+                    0,
+                    /*apply_lfnst=*/ info.lfnst_idx > 0 && !transform_skip,
+                    info.cu_act_enabled_flag,
+                )?;
+                // §8.7.4.1 inverse LFNST — when lfnst_idx > 0 the dequantised
+                // coefficients are passed through the secondary non-separable
+                // transform before the regular separable inverse transform.
+                // ApplyLfnstFlag[0] == (lfnst_idx > 0) on this luma path
+                // (§8.7.4.1 eq. 179). LFNST is mutually exclusive with
+                // transform-skip (the lfnst_idx parse is gated on
+                // transform_skip_flag == 0), so it never fires when
+                // `transform_skip` is set.
+                if info.lfnst_idx > 0 && !transform_skip {
+                    // The §8.4.5.2.7 wide-angle remap (for non-square TBs) is
+                    // now applied inside `apply_inverse_lfnst` from the TB
+                    // dimensions, so both square and non-square intra TBs run
+                    // through the inverse LFNST.
+                    // CoeffMin / CoeffMax for the active Log2TransformRange.
+                    let max_c = (1i32 << log2_tr_range) - 1;
+                    crate::lfnst::apply_inverse_lfnst(
+                        &mut d,
+                        n_tb_w,
+                        n_tb_h,
+                        info.intra_pred_mode_y as i32,
+                        info.lfnst_idx,
+                        -(max_c + 1),
+                        max_c,
+                    )?;
+                }
+                if transform_skip {
+                    // Transform-skip (BDPCM or plain transform_skip_flag):
+                    // the dequantised d[] is the residual sample array
+                    // directly (§8.7.4.6 — when transform_skip_flag is 1,
+                    // res[x][y] = d[x][y] >> 0). The BDPCM accumulation pass
+                    // (eq. 1153/1154) is folded inside `dequantize_tb_flat`
+                    // when `bdpcm` is set.
+                    d
+                } else {
+                    // §8.7.4.1 horizontal / vertical transform kernel
+                    // selection. Implicit MTS substitutes DST-VII for small
+                    // (4..16) intra TBs when `sps_mts_enabled_flag == 1 &&
+                    // sps_explicit_mts_intra_enabled_flag == 0 && lfnst_idx
+                    // == 0 && !MIP`; explicit MTS picks the Table-39 pair from
+                    // `mts_idx`. `lfnst_idx != 0` keeps the primary transform
+                    // at DCT-II (mts_idx inferred 0).
+                    let (tr_h, tr_v) = crate::transform::intra_luma_tr_types(
+                        tools.mts_enabled,
+                        tools.explicit_mts_intra_enabled,
+                        info.mts_idx,
+                        info.lfnst_idx,
+                        info.intra_mip_flag,
+                        n_tb_w as u32,
+                        n_tb_h as u32,
+                    );
+                    // §8.7.4.1 non-zero coefficient extent. When the inverse
+                    // LFNST is active (ApplyLfnstFlag[0]) the secondary
+                    // transform leaves only a small low-frequency corner, so
+                    // eqs. 1169 / 1170 cap nonZeroW / nonZeroH at 4 (a 4-wide
+                    // or 4-tall TB) or 8 otherwise. Otherwise eqs. 1171 / 1172
+                    // apply: a DST-VII / DCT-VIII direction caps the non-zero
+                    // extent at 16, DCT-II at 32.
+                    let (non_zero_w, non_zero_h) = if info.lfnst_idx > 0 {
+                        let nz = if n_tb_w == 4 || n_tb_h == 4 { 4 } else { 8 };
+                        (n_tb_w.min(nz), n_tb_h.min(nz))
+                    } else {
+                        (
+                            n_tb_w.min(if tr_h != TrType::DctII { 16 } else { 32 }),
+                            n_tb_h.min(if tr_v != TrType::DctII { 16 } else { 32 }),
+                        )
+                    };
+                    inverse_transform_2d(
+                        n_tb_w,
+                        n_tb_h,
+                        non_zero_w,
+                        non_zero_h,
+                        tr_h,
+                        tr_v,
+                        &d,
+                        bit_depth,
+                        log2_tr_range,
+                    )?
+                }
+            } else {
+                vec![0i32; n_tb_w * n_tb_h]
+            };
 
         // Debug aid (`H266_DBG_TB=x,y`): dump the single-TB intra
         // luma pipeline state (parsed non-zero levels, prediction row
@@ -6285,6 +6309,11 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
                 );
             }
         }
+        let converted = if info.cu_act_enabled_flag {
+            Some(self.act_chroma(info, residual, &mut residual_samples)?)
+        } else {
+            None
+        };
         // 5. Reconstruct (eq. 1426). The destination plane row stride
         // matches its sample width by construction (PicturePlane::filled).
         reconstruct_tb_into(
@@ -6307,7 +6336,10 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         // luma, just at half spatial resolution and with the §8.4.3
         // chroma intra-mode mapping already baked into
         // `info.intra_pred_mode_c`.
-        if self.sps.sps_chroma_format_idc != 0 && tree != TreeType::DualTreeLuma {
+        if let Some([cb, cr]) = converted {
+            self.predict_chroma(1, cu, info, ChromaSignal::Converted(cb), bit_depth, out)?;
+            self.predict_chroma(2, cu, info, ChromaSignal::Converted(cr), bit_depth, out)?;
+        } else if self.sps.sps_chroma_format_idc != 0 && tree != TreeType::DualTreeLuma {
             if info.tu_c_res_mode != 0 {
                 // §8.7.2 joint Cb-Cr (intra): predictions first, then
                 // both residuals from the single coded TB.
@@ -6352,7 +6384,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             tu_cr_coded: info.tu_cr_coded_flag,
             bdpcm_luma: info.intra_bdpcm_luma,
             bdpcm_chroma: info.intra_bdpcm_chroma,
-            qp_c: self.deblock_chroma_qps(
+            qp_c: self.chroma_qps(
                 qp_y.clamp(0, 63),
                 info.cu_chroma_qp_offset_flag,
                 info.cu_chroma_qp_offset_idx,
@@ -6606,7 +6638,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             tu_cr_coded: info.tu_cr_coded_flag,
             bdpcm_luma: false,
             bdpcm_chroma: false,
-            qp_c: self.deblock_chroma_qps(
+            qp_c: self.chroma_qps(
                 qp_y,
                 info.cu_chroma_qp_offset_flag,
                 info.cu_chroma_qp_offset_idx,
@@ -7952,7 +7984,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             tu_cr_coded: info.tu_cr_coded_flag,
             bdpcm_luma: false,
             bdpcm_chroma: false,
-            qp_c: self.deblock_chroma_qps(
+            qp_c: self.chroma_qps(
                 qp_y,
                 info.cu_chroma_qp_offset_flag,
                 info.cu_chroma_qp_offset_idx,
@@ -8036,37 +8068,25 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         if crate::deblock::dbg_skip_stage_recon("res") {
             return Ok(());
         }
+        if info.cu_act_enabled_flag {
+            if residual.inter_tus.is_empty() {
+                return self.add_inter_act(cu, info, residual, out, bit_depth);
+            }
+            for tu in &residual.inter_tus {
+                let (block, flags, levels) = Self::transform_tile(cu, info, tu);
+                self.add_inter_act(&block, &flags, &levels, out, bit_depth)?;
+            }
+            return Ok(());
+        }
         // r443 — §7.3.11.9 multi-TB tiling: per-TU residual adds (each
         // ≤MaxTbSizeY leaf carries its own CBFs / joint-CbCr mode /
         // chroma TBs at its own offset).
         if !residual.inter_tus.is_empty() {
             return self.add_inter_cu_residual_tiled(cu, info, residual, bit_depth, out);
         }
-        if info.cu_sbt_flag {
+        let sbt = self.sbt_residual(cu, info);
+        if let Some((geo, (tr_h, tr_v))) = sbt {
             if info.tu_y_coded_flag && !residual.luma_levels.is_empty() {
-                let geo = crate::transform::sbt_geometry(
-                    cu.cu.w,
-                    cu.cu.h,
-                    info.cu_sbt_quad_flag,
-                    info.cu_sbt_horizontal_flag,
-                    info.cu_sbt_pos_flag,
-                );
-                // §8.7.4.1 — the Table 40 DST-VII / DCT-VIII pair
-                // applies only under `implicitMtsEnabled == 1`:
-                // `sps_mts_enabled_flag == 1 && Max(nTbW, nTbH) <= 32`
-                // (DCT-II otherwise).
-                let (tr_h, tr_v) =
-                    if self.sps.tool_flags.mts_enabled_flag && geo.res_w.max(geo.res_h) <= 32 {
-                        crate::transform::sbt_tr_types(
-                            info.cu_sbt_horizontal_flag,
-                            info.cu_sbt_pos_flag,
-                        )
-                    } else {
-                        (
-                            crate::transform::TrType::DctII,
-                            crate::transform::TrType::DctII,
-                        )
-                    };
                 self.add_inter_residual_plane_tr(
                     /*c_idx=*/ 0,
                     (cu.cu.x + geo.res_x) as usize,
@@ -8145,14 +8165,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             let (sw, sh) = (sw as usize, sh as usize);
             // r449 — an SBT CU's chroma residual lives in the residual
             // sub-TU's chroma rect (§7.3.11.9), not the CU rect.
-            let (c_x, c_y, c_w, c_h) = if info.cu_sbt_flag {
-                let geo = crate::transform::sbt_geometry(
-                    cu.cu.w,
-                    cu.cu.h,
-                    info.cu_sbt_quad_flag,
-                    info.cu_sbt_horizontal_flag,
-                    info.cu_sbt_pos_flag,
-                );
+            let (c_x, c_y, c_w, c_h) = if let Some((geo, _)) = sbt {
                 (
                     ((cu.cu.x + geo.res_x) as usize) / sw,
                     ((cu.cu.y + geo.res_y) as usize) / sh,
@@ -9735,7 +9748,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             tu_cr_coded: info.tu_cr_coded_flag,
             bdpcm_luma: false,
             bdpcm_chroma: false,
-            qp_c: self.deblock_chroma_qps(
+            qp_c: self.chroma_qps(
                 qp_y,
                 info.cu_chroma_qp_offset_flag,
                 info.cu_chroma_qp_offset_idx,
@@ -10364,7 +10377,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             tu_cr_coded: info.tu_cr_coded_flag,
             bdpcm_luma: false,
             bdpcm_chroma: false,
-            qp_c: self.deblock_chroma_qps(
+            qp_c: self.chroma_qps(
                 qp_y,
                 info.cu_chroma_qp_offset_flag,
                 info.cu_chroma_qp_offset_idx,
@@ -10749,7 +10762,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             tu_cr_coded: info.tu_cr_coded_flag,
             bdpcm_luma: false,
             bdpcm_chroma: false,
-            qp_c: self.deblock_chroma_qps(
+            qp_c: self.chroma_qps(
                 qp_y,
                 info.cu_chroma_qp_offset_flag,
                 info.cu_chroma_qp_offset_idx,
@@ -11044,6 +11057,51 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         if n_tb_w == 0 || n_tb_h == 0 || levels.len() != n_tb_w * n_tb_h {
             return Ok(());
         }
+        let mut res = self.inter_tb_residual(
+            c_idx,
+            n_tb_w,
+            n_tb_h,
+            levels,
+            cu_qp_delta,
+            bit_depth,
+            tr_h,
+            tr_v,
+            transform_skip,
+            cu_chroma_qp_offset,
+            false,
+        )?;
+        // §8.7.5.3 eqs. 1219 / 1220 — when LMCS chroma residual scaling
+        // applies to this chroma TB the caller passes the eq. 1218
+        // `varScale`; the residual is folded before the eq. 1220 add.
+        if c_idx != 0 {
+            if let Some(vs) = lmcs_chroma_var_scale {
+                lmcs_scale_chroma_residuals(&mut res, vs, bit_depth);
+            }
+        }
+        let plane = match c_idx {
+            0 => &mut out.luma,
+            1 => &mut out.cb,
+            2 => &mut out.cr,
+            _ => return Ok(()),
+        };
+        Self::add_prediction_residual(plane, x0, y0, n_tb_w, n_tb_h, &res, bit_depth)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn inter_tb_residual(
+        &self,
+        c_idx: u32,
+        n_tb_w: usize,
+        n_tb_h: usize,
+        levels: &[i32],
+        cu_qp_delta: i32,
+        bit_depth: u32,
+        tr_h: TrType,
+        tr_v: TrType,
+        transform_skip: bool,
+        cu_chroma_qp_offset: i32,
+        act: bool,
+    ) -> Result<Vec<i32>> {
         // §8.7.3 — QP for this component. Luma is slice QP + cu_qp_delta;
         // chroma maps through `chroma_qp_identity` (QpC = QpY + offset,
         // clamped) mirroring the intra chroma reconstruction path.
@@ -11087,12 +11145,13 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             PredModeKind::InterOrIbc,
             c_idx,
             /*apply_lfnst=*/ false,
+            act,
         )?;
         // §8.7.4.6 — when transform_skip_flag is 1 the dequantised array is
         // the residual sample array directly (res[x][y] = d[x][y]); the
         // separable inverse transform is bypassed. Otherwise run the
         // §8.7.4.1 kernel pair selected by the caller.
-        let mut res = if transform_skip {
+        Ok(if transform_skip {
             d
         } else {
             // §8.7.4.1 eqs. 1171 / 1172 — non-zero coefficient ranges depend
@@ -11118,27 +11177,197 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
                 bit_depth,
                 log2_tr_range,
             )?
+        })
+    }
+
+    // §§8.4.1, 8.5.1 and 8.7.2 — ACT operates on signed, co-located TBs.
+    // A plane without coefficients can still receive a nonzero residual.
+    // Single-tree chroma uses DCT-II or transform skip, never LFNST.
+    fn act_chroma(
+        &self,
+        info: &LeafCuInfo,
+        residual: &LeafCuResidual,
+        luma: &mut [i32],
+    ) -> Result<[Vec<i32>; 2]> {
+        use crate::transform::{
+            CodedTransform, TuCResMode, act_residual_modification, derive_coded_c_idx,
+            scaling_and_transformation,
         };
-        // §8.7.5.3 eqs. 1219 / 1220 — when LMCS chroma residual scaling
-        // applies to this chroma TB the caller passes the eq. 1218
-        // `varScale`; the residual is folded before the eq. 1220 add.
-        if c_idx != 0 {
-            if let Some(vs) = lmcs_chroma_var_scale {
-                lmcs_scale_chroma_residuals(&mut res, vs, bit_depth);
+        let bit_depth = self.sps.sps_bitdepth_minus8 as u32 + 8;
+        let (w, h) = (info.cb_width as usize, info.cb_height as usize);
+        let mode = TuCResMode::from_raw(info.tu_c_res_mode)?;
+        let qp_y = self.cabac.slice_qp_y.0 + info.cu_qp_delta_val;
+        let qps = self.chroma_qps(
+            qp_y,
+            info.cu_chroma_qp_offset_flag,
+            info.cu_chroma_qp_offset_idx,
+        );
+        let pred = if info.pred_mode == CuPredMode::Intra {
+            PredModeKind::Intra
+        } else {
+            PredModeKind::InterOrIbc
+        };
+        let decode = |c_idx| -> Result<Vec<i32>> {
+            let coded_idx = derive_coded_c_idx(c_idx, mode);
+            let (flag, levels, skip) = if coded_idx == 1 {
+                (
+                    info.tu_cb_coded_flag,
+                    &residual.cb_levels,
+                    info.transform_skip_cb,
+                )
+            } else {
+                (
+                    info.tu_cr_coded_flag,
+                    &residual.cr_levels,
+                    info.transform_skip_cr,
+                )
+            };
+            if !flag {
+                return Ok(vec![0; w * h]);
             }
-        }
-        // §8.7.5.1 — recSamples = Clip1(predSamples + resSamples). The
-        // plane already holds predSamples; read each sample as pred,
-        // add residual, clip. The 8-bit `PictureBuffer` stores narrowed
-        // samples, so lift to `bit_depth` scale before the add when
-        // bit_depth > 8 and narrow back afterwards (byte-identical to
-        // the intra `reconstruct_tb_into` convention at bit_depth == 8).
-        let plane = match c_idx {
-            0 => &mut out.luma,
-            1 => &mut out.cb,
-            2 => &mut out.cr,
-            _ => return Ok(()),
+            let qp = qps[if mode == TuCResMode::CbCrCoded {
+                2
+            } else {
+                coded_idx as usize - 1
+            }];
+            let params = DequantParams {
+                bit_depth,
+                log2_transform_range: self.log2_transform_range(),
+                n_tb_w: info.cb_width,
+                n_tb_h: info.cb_height,
+                qp: qp + 6 * self.sps.sps_bitdepth_minus8 as i32,
+                qp_prime_ts_min: 4 + 6 * self.sps.tool_flags.min_qp_prime_ts as i32,
+                dep_quant: self.sh.sh_dep_quant_used_flag,
+                transform_skip: skip,
+                bdpcm: false,
+                bdpcm_dir: false,
+            };
+            let d = self.dequantize_tb(levels, &params, pred, coded_idx, false, true)?;
+            let transform = if skip {
+                CodedTransform::Skip
+            } else {
+                CodedTransform::Transform {
+                    non_zero_w: w.min(32),
+                    non_zero_h: h.min(32),
+                    tr_type_hor: TrType::DctII,
+                    tr_type_ver: TrType::DctII,
+                }
+            };
+            scaling_and_transformation(
+                c_idx,
+                mode,
+                self.ph_joint_cbcr_sign,
+                w,
+                h,
+                &d,
+                transform,
+                bit_depth,
+                params.log2_transform_range,
+            )
         };
+        let mut cb = decode(1)?;
+        let mut cr = decode(2)?;
+        act_residual_modification(w, h, luma, &mut cb, &mut cr, bit_depth)?;
+        Ok([cb, cr])
+    }
+
+    // §7.4.12.5 and §8.7.4.1. Only the selected TU carries residuals.
+    // ACT must convert that same region, leaving the other TU at prediction.
+    fn sbt_residual(
+        &self,
+        cu: &CtuCu,
+        info: &LeafCuInfo,
+    ) -> Option<(crate::transform::SbtGeometry, (TrType, TrType))> {
+        if !info.cu_sbt_flag {
+            return None;
+        }
+        let geo = crate::transform::sbt_geometry(
+            cu.cu.w,
+            cu.cu.h,
+            info.cu_sbt_quad_flag,
+            info.cu_sbt_horizontal_flag,
+            info.cu_sbt_pos_flag,
+        );
+        // §8.7.4.1 — the Table 40 DST-VII / DCT-VIII pair
+        // applies only under `implicitMtsEnabled == 1`:
+        // `sps_mts_enabled_flag == 1 && Max(nTbW, nTbH) <= 32`
+        // (DCT-II otherwise).
+        let (tr_h, tr_v) = if self.sps.tool_flags.mts_enabled_flag && geo.res_w.max(geo.res_h) <= 32
+        {
+            crate::transform::sbt_tr_types(info.cu_sbt_horizontal_flag, info.cu_sbt_pos_flag)
+        } else {
+            (
+                crate::transform::TrType::DctII,
+                crate::transform::TrType::DctII,
+            )
+        };
+        Some((geo, (tr_h, tr_v)))
+    }
+
+    fn add_inter_act(
+        &self,
+        cu: &CtuCu,
+        info: &LeafCuInfo,
+        residual: &LeafCuResidual,
+        out: &mut PictureBuffer,
+        bit_depth: u32,
+    ) -> Result<()> {
+        let mut flags = *info;
+        let (x, y, transform) = if let Some((geo, pair)) = self.sbt_residual(cu, info) {
+            flags.cb_width = geo.res_w;
+            flags.cb_height = geo.res_h;
+            (cu.cu.x + geo.res_x, cu.cu.y + geo.res_y, pair)
+        } else {
+            let pair = crate::transform::mts_idx_to_tr_types(info.mts_idx)
+                .ok_or_else(|| Error::invalid("h266 ACT: invalid inter mts_idx"))?;
+            (cu.cu.x, cu.cu.y, pair)
+        };
+        let (w, h) = (flags.cb_width as usize, flags.cb_height as usize);
+        let (x0, y0) = (x as usize, y as usize);
+        let mut y = if info.tu_y_coded_flag {
+            let (tr_h, tr_v) = transform;
+            self.inter_tb_residual(
+                0,
+                w,
+                h,
+                &residual.luma_levels,
+                info.cu_qp_delta_val,
+                bit_depth,
+                tr_h,
+                tr_v,
+                info.transform_skip_luma,
+                0,
+                true,
+            )?
+        } else {
+            vec![0; w * h]
+        };
+        let [cb, cr] = self.act_chroma(&flags, residual, &mut y)?;
+        Self::add_prediction_residual(&mut out.luma, x0, y0, w, h, &y, bit_depth)?;
+        let vs = if w * h > 4 {
+            self.lmcs_chroma_var_scale_for_cu(cu, out)
+        } else {
+            None
+        };
+        for (plane, mut samples) in [(&mut out.cb, cb), (&mut out.cr, cr)] {
+            if let Some(scale) = vs {
+                lmcs_scale_chroma_residuals(&mut samples, scale, bit_depth);
+            }
+            Self::add_prediction_residual(plane, x0, y0, w, h, &samples, bit_depth)?;
+        }
+        Ok(())
+    }
+
+    // §8.7.5.1, add signed residuals before clipping.
+    fn add_prediction_residual(
+        plane: &mut PicturePlane,
+        x0: usize,
+        y0: usize,
+        n_tb_w: usize,
+        n_tb_h: usize,
+        res: &[i32],
+        bit_depth: u32,
+    ) -> Result<()> {
         let stride = plane.stride;
         let height = plane.height;
         if x0 + n_tb_w > stride || y0 + n_tb_h > height {
@@ -11260,6 +11489,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             PredModeKind::InterOrIbc,
             coded_c_idx,
             /*apply_lfnst=*/ false,
+            false,
         )?;
         // §8.7.4.6 — when the coded chroma TB carries transform_skip the
         // single dequantised block is the residual directly (CodedTransform
@@ -11423,6 +11653,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             PredModeKind::Intra,
             coded_c_idx,
             apply_lfnst,
+            false,
         )?;
         if apply_lfnst {
             let pm = lfnst_pred_mode.unwrap_or(INTRA_PLANAR);
@@ -11892,7 +12123,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             tu_cr_coded: info.tu_cr_coded_flag,
             bdpcm_luma: false,
             bdpcm_chroma: false,
-            qp_c: self.deblock_chroma_qps(
+            qp_c: self.chroma_qps(
                 qp_y.clamp(0, 63),
                 info.cu_chroma_qp_offset_flag,
                 info.cu_chroma_qp_offset_idx,
@@ -12103,8 +12334,14 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
                     bdpcm_dir: false,
                 };
                 let apply_lfnst = info.lfnst_idx > 0;
-                let mut d =
-                    self.dequantize_tb(&sub.levels, &params, PredModeKind::Intra, 0, apply_lfnst)?;
+                let mut d = self.dequantize_tb(
+                    &sub.levels,
+                    &params,
+                    PredModeKind::Intra,
+                    0,
+                    apply_lfnst,
+                    false,
+                )?;
                 let (tr_h, tr_v, non_zero_w, non_zero_h) = if apply_lfnst {
                     // §8.7.4.1 — LFNST pins the primary transform to
                     // DCT-II (the trType derivation's first arm) and
@@ -12214,30 +12451,20 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         bit_depth: u32,
         out: &mut PictureBuffer,
     ) -> Result<()> {
-        self.reconstruct_chroma_plane_lfnst(
-            c_idx, cu, info, levels, coded_flag, bit_depth, out, None,
-        )
+        let signal = ChromaSignal::Coefficients(if coded_flag { levels } else { &[] }, None);
+        self.predict_chroma(c_idx, cu, info, signal, bit_depth, out)
     }
 
-    /// [`Self::reconstruct_chroma_plane`] with an optional chroma LFNST
-    /// activation. `lfnst_pred_mode` is `Some(predModeIntra)` only on
-    /// the DUAL_TREE_CHROMA path when `lfnst_idx > 0` (§8.7.4.1 eq. 180
-    /// — `ApplyLfnstFlag[cIdx] = lfnst_idx > 0 && treeType ==
-    /// DUAL_TREE_CHROMA`); the mode is the eq. 1157 `IntraPredModeC`
-    /// with the CCLM arms resolved to the collocated luma centre mode
-    /// (MIP collocated → INTRA_PLANAR). Single-tree callers always pass
-    /// `None` — LFNST never applies to chroma there.
-    #[allow(clippy::too_many_arguments)]
-    fn reconstruct_chroma_plane_lfnst(
+    /// Dual-tree chroma can use its collocated LFNST mode. ACT has
+    /// already converted the three signed residuals as a unit.
+    fn predict_chroma(
         &self,
         c_idx: u32,
         cu: &CtuCu,
         info: &LeafCuInfo,
-        levels: &[i32],
-        coded_flag: bool,
+        signal: ChromaSignal<'_>,
         bit_depth: u32,
         out: &mut PictureBuffer,
-        lfnst_pred_mode: Option<u32>,
     ) -> Result<()> {
         // §6.2 chroma sub-sampling (SubWidthC / SubHeightC).
         let (sub_w, sub_h) = self.sub_wh();
@@ -12465,8 +12692,11 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         // 2×2 / 2×4 / 4×2 chroma sizes (from 4×4 / 4×8 / 8×4 luma CUs
         // under 4:2:0) now go through the dequant + IDCT pipeline
         // alongside the 4+ sizes.
-        let residual_samples: Vec<i32> =
-            if coded_flag && !levels.is_empty() && n_tb_w >= 2 && n_tb_h >= 2 {
+        let residual_samples = match signal {
+            ChromaSignal::Converted(samples) => samples,
+            ChromaSignal::Coefficients(levels, lfnst_pred_mode)
+                if !levels.is_empty() && n_tb_w >= 2 && n_tb_h >= 2 =>
+            {
                 // §8.7.1 chroma QP (eqs. 1147 / 1148): identity mapping
                 // qPi → QpC, plus the additive
                 // `pps_c?_qp_offset + sh_c?_qp_offset + CuQpOffsetC?` term.
@@ -12528,8 +12758,14 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
                 // and never on a transform-skip TB.
                 let apply_lfnst =
                     lfnst_pred_mode.is_some() && info.lfnst_idx > 0 && !transform_skip;
-                let mut d =
-                    self.dequantize_tb(levels, &params, PredModeKind::Intra, c_idx, apply_lfnst)?;
+                let mut d = self.dequantize_tb(
+                    levels,
+                    &params,
+                    PredModeKind::Intra,
+                    c_idx,
+                    apply_lfnst,
+                    false,
+                )?;
                 if apply_lfnst {
                     // §8.7.4.1 – §8.7.4.3 — inverse LFNST on the chroma
                     // TB with the eq. 1157 predModeIntra (CCLM already
@@ -12576,9 +12812,9 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
                         log2_tr_range,
                     )?
                 }
-            } else {
-                vec![0i32; n_tb_w * n_tb_h]
-            };
+            }
+            ChromaSignal::Coefficients(..) => vec![0i32; n_tb_w * n_tb_h],
+        };
 
         // §8.7.5.3 eqs. 1219 / 1220 — scale the residual before the
         // eq. 1220 add when LMCS chroma residual scaling applies (an
@@ -18646,6 +18882,24 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_colour_transform_matches_vtm() {
+        // VTM 24.0 4:4:4. The first frame uses PLT and the P picture
+        // codes only Y. Conversion produces a residual on both chroma planes.
+        check_vtm_hashes(include_bytes!("../tests/data/vtm-act-palette-inter.vvc"), 2);
+        // Two 32x32 intra blocks and an inter residual at 10 bits.
+        check_vtm_hashes(include_bytes!("../tests/data/vtm-act-gbr.vvc"), 3);
+        // Intra LFNST, joint CbCr and a 64x64 CU with four distinct
+        // 32x32 transform blocks, all using converted residuals.
+        check_vtm_hashes(include_bytes!("../tests/data/vtm-act-lfnst.vvc"), 1);
+        check_vtm_hashes(include_bytes!("../tests/data/vtm-act-joint.vvc"), 3);
+        check_vtm_hashes(include_bytes!("../tests/data/vtm-act-tiled.vvc"), 3);
+        // A quarter-width left strip with just Y and a lower half with
+        // Y + Cr. The following skip reads the entire reference frame.
+        check_vtm_hashes(include_bytes!("../tests/data/vtm-act-sbt-y.vvc"), 3);
+        check_vtm_hashes(include_bytes!("../tests/data/vtm-act-sbt-cr.vvc"), 3);
+    }
+
+    #[test]
     fn explicit_inter_mts_matches_vtm() {
         // VTM 24.0, 64x64 synthetic checkerboard with an increasing
         // sinusoidal residual. Low-delay P, QP 24, MTS=2, SBT=SAO=ALF=0.
@@ -18674,7 +18928,7 @@ mod tests {
         let data = [0; 32];
         let mut walker = CtuWalker::begin_slice(&layout, &sps, &pps, &sh, 0, &data).unwrap();
         let mut out = PictureBuffer::yuv420_filled(128, 128, 0);
-        for row in out.luma.samples.chunks_exact_mut(128).take(64) {
+        for row in &mut out.luma.samples.as_chunks_mut::<128>().0[..64] {
             row[..64].fill(37);
         }
         walker.mark_reconstructed_luma(0, 0, 64, 64);

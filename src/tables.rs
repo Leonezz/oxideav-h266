@@ -137,6 +137,8 @@ pub enum SyntaxCtx {
     /// Table 67 — `pred_mode_plt_flag` (3 ctxIdx, one per initType;
     /// ctxInc = 0 per Table 131).
     PredModePltFlag,
+    /// Table 68 — `cu_act_enabled_flag`, one context per initType.
+    CuActEnabledFlag,
     /// Table 99 — `copy_above_palette_indices_flag` (3 ctxIdx, one per
     /// initType; ctxInc = 0 per Table 131).
     CopyAbovePaletteIndicesFlag,
@@ -337,6 +339,10 @@ pub const NON_INTER_FLAG_SHIFT: &[u8] = &[1, 0, 1, 0];
 ///   shiftIdx  |  1 | 1 |  1 |
 pub const PRED_MODE_PLT_FLAG_INIT: &[u8] = &[25, 0, 17];
 pub const PRED_MODE_PLT_FLAG_SHIFT: &[u8] = &[1, 1, 1];
+
+/// H.266 Table 68, indexed by initType (I, P, B).
+pub const CU_ACT_ENABLED_FLAG_INIT: &[u8] = &[52, 46, 46];
+pub const CU_ACT_ENABLED_FLAG_SHIFT: &[u8] = &[1, 1, 1];
 
 /// Table 99 — `copy_above_palette_indices_flag` (3 ctxIdx, one per
 /// initType ∈ {0, 1, 2}). From the spec table:
@@ -947,6 +953,7 @@ fn table_for(kind: SyntaxCtx) -> (&'static [u8], &'static [u8]) {
         SyntaxCtx::ParLevelFlag => (PAR_LEVEL_FLAG_INIT, PAR_LEVEL_FLAG_SHIFT),
         SyntaxCtx::LfnstIdx => (LFNST_IDX_INIT, LFNST_IDX_SHIFT),
         SyntaxCtx::MtsIdx => (MTS_IDX_INIT, MTS_IDX_SHIFT),
+        SyntaxCtx::CuActEnabledFlag => (CU_ACT_ENABLED_FLAG_INIT, CU_ACT_ENABLED_FLAG_SHIFT),
         SyntaxCtx::PredModePltFlag => (PRED_MODE_PLT_FLAG_INIT, PRED_MODE_PLT_FLAG_SHIFT),
         SyntaxCtx::CopyAbovePaletteIndicesFlag => (
             COPY_ABOVE_PALETTE_INDICES_FLAG_INIT,
@@ -1079,6 +1086,7 @@ mod tests {
             SyntaxCtx::CuSkipFlag,
             SyntaxCtx::PredModeIbcFlag,
             SyntaxCtx::PredModePltFlag,
+            SyntaxCtx::CuActEnabledFlag,
             SyntaxCtx::CopyAbovePaletteIndicesFlag,
             SyntaxCtx::PaletteTransposeFlag,
             SyntaxCtx::RunCopyFlag,
