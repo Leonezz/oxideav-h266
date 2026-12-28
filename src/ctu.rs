@@ -1779,7 +1779,9 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             None
         };
         let m = expand_scaling_matrix(
-            &data.scaling_matrix_rec[id as usize],
+            data.scaling_matrix_rec
+                .get(id as usize)
+                .ok_or_else(|| Error::invalid("h266: missing scaling matrix"))?,
             log2_matrix_size(id),
             n_tb_w,
             n_tb_h,
@@ -1913,6 +1915,18 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
     ///   §8.8.2.3 to `idxYInv` and eq. 1218 to
     ///   `ChromaScaleCoeff[ idxYInv ]`.
     fn lmcs_chroma_var_scale_for_cu(&self, cu: &CtuCu, out: &PictureBuffer) -> Option<u32> {
+        self.lmcs_chroma_var_scale_at(cu, out, cu.cu.x as usize, cu.cu.y as usize)
+    }
+
+    // §8.7.5.3 (1215). Locate the aligned reference from the chroma TB
+    // in luma coordinates, retaining the parent CU for the origin lookup.
+    fn lmcs_chroma_var_scale_at(
+        &self,
+        cu: &CtuCu,
+        out: &PictureBuffer,
+        x: usize,
+        y: usize,
+    ) -> Option<u32> {
         if !self.lmcs_active() {
             return None;
         }
@@ -1922,11 +1936,8 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         }
         let bit_depth = self.sps.sps_bitdepth_minus8 as u32 + 8;
         let size_y = (1usize << self.layout.ctb_log2_size_y).min(64);
-        // Aligned corner of the sizeY region containing the CU's luma
-        // origin (the chroma TB sits at the CU corner, so eq. 1215
-        // gives back the CU's luma origin).
-        let ax = (cu.cu.x as usize) / size_y * size_y;
-        let ay = (cu.cu.y as usize) / size_y * size_y;
+        let ax = x / size_y * size_y;
+        let ay = y / size_y * size_y;
         let inside_current = ax >= cu.cu.x as usize
             && ax < (cu.cu.x + cu.cu.w) as usize
             && ay >= cu.cu.y as usize
@@ -8006,6 +8017,77 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         Ok(())
     }
 
+    /// Apply §§8.5.8, 8.7 to a replacement motion-compensated prediction.
+    ///
+    /// Use the same parsed, single-tree inter leaf and picture as in
+    /// [`Self::reconstruct_leaf_cu`], immediately after that call and before
+    /// decoding another CU. Replace the entire CU on every plane with
+    /// unreshaped prediction samples first. This is for external reference
+    /// resampling when the original motion field remains valid. It does
+    /// not commit motion, neighbours, QP history or filter edges again.
+    /// IBC history and CIIP cannot be repaired by replacing a prediction.
+    /// On failure discard the picture.
+    pub fn reconstruct_inter_from_prediction(
+        &self,
+        cu: &CtuCu,
+        info: &LeafCuInfo,
+        residual: &LeafCuResidual,
+        out: &mut PictureBuffer,
+    ) -> Result<()> {
+        let b = &cu.cu;
+        let layout = self.layout;
+        let valid_side = |v: u32| v.is_power_of_two() && (4..=layout.ctb_size_y).contains(&v);
+        if info.pred_mode != CuPredMode::Inter
+            || info.tree != TreeType::SingleTree
+            || info.inter.merge_data.ciip_flag
+            || self.ibc.is_some()
+            || !valid_side(b.w)
+            || !valid_side(b.h)
+            || (b.x, b.y, b.w, b.h) != (info.x0, info.y0, info.cb_width, info.cb_height)
+            || b.x.saturating_add(b.w) > layout.pic_width_luma
+            || b.y.saturating_add(b.h) > layout.pic_height_luma
+            || info.lfnst_idx != 0
+            || (info.cu_act_enabled_flag
+                && (!self.sps.tool_flags.act_enabled_flag || self.sps.sps_chroma_format_idc != 3))
+        {
+            return Err(Error::invalid("h266: incompatible inter prediction leaf"));
+        }
+        let (sw, sh) = self.sub_wh();
+        let valid_plane = |plane: &PicturePlane, sx: u32, sy: u32| {
+            plane.bit_depth == self.sps.bit_depth_y()
+                && plane.width == (layout.pic_width_luma / sx) as usize
+                && plane.height == (layout.pic_height_luma / sy) as usize
+                && plane.stride >= plane.width
+                && plane
+                    .stride
+                    .checked_mul(plane.height)
+                    .is_some_and(|n| n <= plane.samples.len())
+        };
+        if !valid_plane(&out.luma, 1, 1)
+            || (self.sps.sps_chroma_format_idc != 0
+                && (!valid_plane(&out.cb, sw, sh) || !valid_plane(&out.cr, sw, sh)))
+        {
+            return Err(Error::invalid("h266: incompatible inter prediction buffer"));
+        }
+        // The ordinary decode path owns these offsets. A caller supplying
+        // a replacement prediction must not address an adjacent CU.
+        if !residual.inter_tus.is_empty() {
+            let tiles =
+                crate::transform::transform_tree_tiles(b.w, b.h, 1 << self.max_tb_log2_size_y());
+            if info.cu_sbt_flag
+                || tiles.len() < 2
+                || tiles.len() != residual.inter_tus.len()
+                || tiles
+                    .iter()
+                    .zip(&residual.inter_tus)
+                    .any(|(t, u)| (t.x, t.y, t.w, t.h) != (u.x, u.y, u.w, u.h))
+            {
+                return Err(Error::invalid("h266: incompatible inter prediction tiles"));
+            }
+        }
+        self.add_inter_cu_residual(cu, info, residual, out)
+    }
+
     /// §8.5.8 + §8.7.5.1 inter-residual add for a leaf CU whose
     /// motion-compensated `predSamples` already live in `out`. Shared
     /// by the translational merge / AMVP path
@@ -8020,7 +8102,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
     /// skip per component is honoured via the parsed `transform_skip_*`
     /// flags.
     fn add_inter_cu_residual(
-        &mut self,
+        &self,
         cu: &CtuCu,
         info: &LeafCuInfo,
         residual: &LeafCuResidual,
@@ -8036,7 +8118,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
     /// picture (§8.7.5.2 only maps `CuPredMode == MODE_INTER`
     /// non-CIIP predictions).
     fn add_inter_cu_residual_opts(
-        &mut self,
+        &self,
         cu: &CtuCu,
         info: &LeafCuInfo,
         residual: &LeafCuResidual,
@@ -8070,11 +8152,11 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         }
         if info.cu_act_enabled_flag {
             if residual.inter_tus.is_empty() {
-                return self.add_inter_act(cu, info, residual, out, bit_depth);
+                return self.add_inter_act(cu, cu, info, residual, out, bit_depth);
             }
             for tu in &residual.inter_tus {
                 let (block, flags, levels) = Self::transform_tile(cu, info, tu);
-                self.add_inter_act(&block, &flags, &levels, out, bit_depth)?;
+                self.add_inter_act(cu, &block, &flags, &levels, out, bit_depth)?;
             }
             return Ok(());
         }
@@ -8187,7 +8269,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             // `sh_lmcs_used_flag`) live in the helper. The `invAvgLuma`
             // neighbourhood reads the mapped-domain luma written above.
             let lmcs_cvs = if c_w * c_h > 4 {
-                self.lmcs_chroma_var_scale_for_cu(cu, out)
+                self.lmcs_chroma_var_scale_at(cu, out, c_x * sw, c_y * sh)
             } else {
                 None
             };
@@ -8287,7 +8369,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
     /// and the §8.7.5.3 chroma-residual-scaling `varScale` apply to
     /// every TU.
     fn add_inter_cu_residual_tiled(
-        &mut self,
+        &self,
         cu: &CtuCu,
         info: &LeafCuInfo,
         residual: &LeafCuResidual,
@@ -8296,11 +8378,6 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
     ) -> Result<()> {
         let cu_qp_delta = info.cu_qp_delta_val;
         let chroma = self.sps.sps_chroma_format_idc != 0;
-        let lmcs_cvs = if chroma {
-            self.lmcs_chroma_var_scale_for_cu(cu, out)
-        } else {
-            None
-        };
         let cu_off_cb = cu_chroma_qp_offset(
             1,
             info.cu_chroma_qp_offset_flag,
@@ -8354,6 +8431,11 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
                 (tu.w / sw) as usize,
                 (tu.h / sh) as usize,
             );
+            let lmcs_cvs = if c_w * c_h > 4 {
+                self.lmcs_chroma_var_scale_at(cu, out, x0, y0)
+            } else {
+                None
+            };
             if tu.tu_c_res_mode != 0 {
                 // §8.7.2 joint Cb-Cr — one coded TB for both chroma
                 // residuals of THIS TU.
@@ -11306,6 +11388,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
 
     fn add_inter_act(
         &self,
+        parent: &CtuCu,
         cu: &CtuCu,
         info: &LeafCuInfo,
         residual: &LeafCuResidual,
@@ -11345,7 +11428,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         let [cb, cr] = self.act_chroma(&flags, residual, &mut y)?;
         Self::add_prediction_residual(&mut out.luma, x0, y0, w, h, &y, bit_depth)?;
         let vs = if w * h > 4 {
-            self.lmcs_chroma_var_scale_for_cu(cu, out)
+            self.lmcs_chroma_var_scale_at(parent, out, x0, y0)
         } else {
             None
         };
@@ -17435,6 +17518,42 @@ mod tests {
         }
         // Uniform DC lift: all reconstructed luma samples are equal.
         let first = out.luma.samples[0];
+        // A replacement RPR prediction consumes the original DC once.
+        // No second update of any of the walker's histories is needed.
+        let mut revised = PictureBuffer::yuv420_filled(pic_w as usize, pic_h as usize, 80);
+        walker
+            .reconstruct_inter_from_prediction(&ccu, &info, &residual, &mut revised)
+            .unwrap();
+        assert_eq!(revised.luma.samples[0] + 20, first);
+        assert_eq!(
+            revised.luma.samples[15 * revised.luma.stride + 15] + 20,
+            first
+        );
+        assert_eq!(revised.luma.samples[16], 80);
+        assert_eq!(revised.cb.samples, out.cb.samples);
+        assert_eq!(revised.cr.samples, out.cr.samples);
+        let before = revised.luma.samples.clone();
+        let mut invalid = info;
+        invalid.x0 = 4;
+        assert!(
+            walker
+                .reconstruct_inter_from_prediction(&ccu, &invalid, &residual, &mut revised)
+                .is_err()
+        );
+        invalid = info;
+        invalid.inter.merge_data.ciip_flag = true;
+        assert!(
+            walker
+                .reconstruct_inter_from_prediction(&ccu, &invalid, &residual, &mut revised)
+                .is_err()
+        );
+        revised.cb.samples.pop();
+        assert!(
+            walker
+                .reconstruct_inter_from_prediction(&ccu, &info, &residual, &mut revised)
+                .is_err()
+        );
+        assert_eq!(revised.luma.samples, before);
         for y in 0..16usize {
             for x in 0..16usize {
                 assert_eq!(
@@ -17970,6 +18089,56 @@ mod tests {
         w.decode_picture_into(&mut out).unwrap();
     }
 
+    #[test]
+    fn inter_scaling_list_tracks_coded_plane_skip_and_colour_designation() {
+        use crate::scaling_list::ScalingListData;
+
+        let mut sps = dummy_sps(1, 64, 64);
+        sps.sps_chroma_format_idc = 3;
+        sps.tool_flags.act_enabled_flag = true;
+        sps.tool_flags
+            .scaling_matrix_for_alternative_colour_space_disabled_flag = true;
+        let pps = dummy_pps(64, 64, true);
+        let mut sh = intra_slice_header();
+        sh.sh_slice_type = SliceType::P;
+        sh.sh_explicit_scaling_list_used_flag = true;
+        let data = [0u8; 32];
+        // Table 38. A 16x8 inter TB uses #18 for Cb, #19 for Cr.
+        let mut list = ScalingListData::flat16();
+        list.scaling_matrix_rec[18][9] = 32;
+        list.scaling_matrix_dc_rec[4] = 8;
+        for designated in [false, true] {
+            sps.tool_flags.scaling_matrix_designated_colour_space_flag = designated;
+            let layout = CtuLayout::from_sps_pps(&sps, &pps);
+            let mut w = CtuWalker::begin_slice(&layout, &sps, &pps, &sh, 0, &data).unwrap();
+            w.set_scaling_list(&list);
+            let scale = |c, skip, act| {
+                w.scaling_m_for_tb(PredModeKind::InterOrIbc, c, 16, 8, skip, false, act)
+                    .unwrap()
+            };
+            assert!(scale(1, false, designated).is_none());
+            assert!(scale(1, true, !designated).is_none());
+            let cb = scale(1, false, !designated).unwrap();
+            assert_eq!((cb[0], cb[1], cb[18], cb[19]), (8, 16, 32, 32));
+            assert_eq!(scale(2, false, !designated).unwrap(), vec![16; 128]);
+            let mut truncated = list.clone();
+            truncated.scaling_matrix_rec.truncate(18);
+            w.set_scaling_list(&truncated);
+            assert!(
+                w.scaling_m_for_tb(
+                    PredModeKind::InterOrIbc,
+                    1,
+                    16,
+                    8,
+                    false,
+                    false,
+                    !designated
+                )
+                .is_err()
+            );
+        }
+    }
+
     /// Non-identity BD-8 `lmcs_data()` payload used by the LMCS
     /// integration tests: bin 0 is shrunk to 8 codewords (`lmcsCW[0] =
     /// OrgCW − 8 = 8`), every other bin keeps `OrgCW = 16`. `Σ lmcsCW =
@@ -17991,6 +18160,47 @@ mod tests {
             lmcs_delta_abs_crs: 0,
             lmcs_delta_sign_crs_flag: false,
         }
+    }
+
+    #[test]
+    fn inter_chroma_scale_follows_each_aligned_transform_location() {
+        // A 128-wide CTU with a vertical ternary split. The middle CU
+        // spans x=32..96 and has two 32-wide TUs. For the first TU the
+        // aligned sample (0,0) belongs to the left CU (no neighbours).
+        // For the second it is (64,0), inside this CU. Sample at x=31,
+        // not x=63, for §8.7.5.3 (1215)–(1218).
+        let sps = dummy_sps(2, 128, 128);
+        let pps = dummy_pps(128, 128, true);
+        let mut sh = intra_slice_header();
+        sh.sh_slice_type = SliceType::P;
+        sh.sh_lmcs_used_flag = true;
+        let layout = CtuLayout::from_sps_pps(&sps, &pps);
+        let data = [0u8; 32];
+        let mut walker = CtuWalker::begin_slice(&layout, &sps, &pps, &sh, 0, &data).unwrap();
+        walker.set_lmcs(&lmcs_test_data(), true).unwrap();
+        let cu = CtuCu {
+            ctu_addr_rs: 0,
+            cu: Cu {
+                x: 32,
+                y: 0,
+                w: 64,
+                h: 32,
+                cqt_depth: 0,
+                mtt_depth: 2,
+            },
+        };
+        let mut out = PictureBuffer::yuv420_filled(128, 128, 128);
+        for row in out.luma.samples.as_chunks_mut::<128>().0 {
+            row[31] = 0;
+        }
+        assert_eq!(
+            walker.lmcs_chroma_var_scale_at(&cu, &out, 32, 0),
+            Some(2048)
+        );
+        assert_eq!(
+            walker.lmcs_chroma_var_scale_at(&cu, &out, 64, 0),
+            Some(4096)
+        );
     }
 
     #[test]
