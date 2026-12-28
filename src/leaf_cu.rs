@@ -900,9 +900,9 @@ pub struct InterTu {
     /// `TuCResMode` derivation for THIS TU's chroma pair.
     pub joint_cbcr: bool,
     pub tu_c_res_mode: u8,
-    /// Per-TB `transform_skip_flag[..][1] / [2]` (the luma TB of a
-    /// tiled TU can never satisfy the `MaxTsSize` gate — one dim is
-    /// always the 64-sample `MaxTbSizeY` half).
+    /// Per-component transform_skip_flag for the coded TBs of this TU.
+    /// MaxTbSizeY and MaxTsSize can both be 32.
+    pub transform_skip_luma: bool,
     pub transform_skip_cb: bool,
     pub transform_skip_cr: bool,
     /// Row-major coefficient levels (empty when the CBF is 0).
@@ -3930,9 +3930,9 @@ impl<'a, 'b> LeafCuReader<'a, 'b> {
     /// literal `CbWidth > 64 || CbHeight > 64` arm or on a coded flag of
     /// the TU at hand), the per-TU
     /// `tu_joint_cbcr_residual_flag`, and the per-TB residual walks.
-    /// A tiled luma TB never reads `transform_skip_flag` (one dim is
-    /// the 64-sample MaxTbSizeY half > the 32-sample MaxTsSize cap);
-    /// the ≤32 chroma TBs keep their per-component TS gate.
+    /// Test transform skip on each coded TB, after splitting and chroma
+    /// subsampling. A tiled CU is too large for BDPCM, SBT and ISP have
+    /// their own transform paths.
     fn decode_inter_transform_tree_tiled(
         &mut self,
         info: &mut LeafCuInfo,
@@ -4036,22 +4036,12 @@ impl<'a, 'b> LeafCuReader<'a, 'b> {
             }
             tu.tu_c_res_mode = derive_tu_c_res_mode(tu.joint_cbcr, tu.tu_cb_coded, tu.tu_cr_coded);
             if tu.tu_y_coded {
-                let (levels, _) = decode_tb_coefficients_opts(
-                    self.dec,
-                    &mut self.ctxs.residual,
-                    t.w as usize,
-                    t.h as usize,
-                    /*c_idx=*/ 0,
-                    self.tools.rc_opts,
-                )?;
-                tu.luma_levels = levels;
+                (tu.transform_skip_luma, tu.luma_levels) =
+                    self.decode_tiled_tb(t.w as usize, t.h as usize, 0)?;
             }
             let cw = (t.w / sub_w) as usize;
             let ch = (t.h / sub_h) as usize;
             if chroma_available && cw >= 2 && ch >= 2 {
-                let ts_present_chroma = self.tools.transform_skip_enabled
-                    && (cw as u32) <= self.tools.max_ts_size
-                    && (ch as u32) <= self.tools.max_ts_size;
                 for c_idx in [1u32, 2u32] {
                     let coded = if c_idx == 1 {
                         tu.tu_cb_coded
@@ -4063,37 +4053,7 @@ impl<'a, 'b> LeafCuReader<'a, 'b> {
                     if !coded {
                         continue;
                     }
-                    let ts = if ts_present_chroma {
-                        crate::residual::read_transform_skip_flag(
-                            self.dec,
-                            &mut self.ctxs.residual,
-                            c_idx,
-                        )?
-                    } else {
-                        false
-                    };
-                    let levels = if ts && !self.tools.ts_residual_coding_disabled {
-                        crate::residual::decode_ts_tb_coefficients_range(
-                            self.dec,
-                            &mut self.ctxs.residual,
-                            cw,
-                            ch,
-                            c_idx,
-                            self.tools.ts_residual_coding_rice_idx,
-                            /*bdpcm=*/ false,
-                            self.tools.rc_opts.log2_transform_range,
-                        )?
-                    } else {
-                        decode_tb_coefficients_opts(
-                            self.dec,
-                            &mut self.ctxs.residual,
-                            cw,
-                            ch,
-                            c_idx,
-                            self.tools.rc_opts,
-                        )?
-                        .0
-                    };
+                    let (ts, levels) = self.decode_tiled_tb(cw, ch, c_idx)?;
                     if c_idx == 1 {
                         tu.transform_skip_cb = ts;
                         tu.cb_levels = levels;
@@ -4111,6 +4071,37 @@ impl<'a, 'b> LeafCuReader<'a, 'b> {
             residual.inter_tus.push(tu);
         }
         Ok(())
+    }
+
+    /// H.266 §7.3.11.10: a signalled transform skip still uses ordinary
+    /// residual_coding when sh_ts_residual_coding_disabled_flag is set.
+    fn decode_tiled_tb(&mut self, w: usize, h: usize, c_idx: u32) -> Result<(bool, Vec<i32>)> {
+        let ts = self.tools.transform_skip_enabled
+            && w.max(h) <= self.tools.max_ts_size as usize
+            && crate::residual::read_transform_skip_flag(self.dec, &mut self.ctxs.residual, c_idx)?;
+        let levels = if ts && !self.tools.ts_residual_coding_disabled {
+            crate::residual::decode_ts_tb_coefficients_range(
+                self.dec,
+                &mut self.ctxs.residual,
+                w,
+                h,
+                c_idx,
+                self.tools.ts_residual_coding_rice_idx,
+                /*bdpcm=*/ false,
+                self.tools.rc_opts.log2_transform_range,
+            )?
+        } else {
+            decode_tb_coefficients_opts(
+                self.dec,
+                &mut self.ctxs.residual,
+                w,
+                h,
+                c_idx,
+                self.tools.rc_opts,
+            )?
+            .0
+        };
+        Ok((ts, levels))
     }
 
     /// r449 — §7.3.11.9 SBT arm of `transform_tree()`: the CU splits
@@ -5499,6 +5490,87 @@ fn decode_tb_bypass(dec: &mut ArithDecoder<'_>, c_max: u32) -> Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transform_skip_is_per_coded_luma_tile() {
+        use crate::residual_enc::{
+            encode_tb_coefficients, encode_ts_tb_coefficients, write_transform_skip_flag,
+            write_tu_y_coded_flag,
+        };
+
+        // Four 32x32 TUs in scan order. An uncoded TU has no skip bin.
+        // The last TU may bypass the transform independently of the first.
+        for (max_ts, disable_ts_residual) in [(16, false), (32, false), (32, true)] {
+            let mut enc = ArithEncoder::new();
+            let mut ctx = LeafCuCtxs::init(26);
+            let mut levels = [0; 32 * 32];
+            levels[0] = 1;
+            levels[31] = -2;
+            for i in 0..4 {
+                let coded = i == 0 || i == 3;
+                write_tu_y_coded_flag(&mut enc, &mut ctx.residual, coded, false, false, false)
+                    .unwrap();
+                if !coded {
+                    continue;
+                }
+                let skip = max_ts == 32 && i == 3;
+                if max_ts == 32 {
+                    write_transform_skip_flag(&mut enc, &mut ctx.residual, 0, skip).unwrap();
+                }
+                if skip && !disable_ts_residual {
+                    encode_ts_tb_coefficients(
+                        &mut enc,
+                        &mut ctx.residual,
+                        32,
+                        32,
+                        0,
+                        1,
+                        false,
+                        &levels,
+                    )
+                    .unwrap();
+                } else {
+                    encode_tb_coefficients(&mut enc, &mut ctx.residual, 32, 32, 0, &levels)
+                        .unwrap();
+                }
+            }
+            enc.encode_terminate(1).unwrap();
+            let mut data = enc.finish();
+            data.extend_from_slice(&[0; 8]);
+            let tools = CuToolFlags {
+                chroma_format_idc: 0,
+                transform_skip_enabled: true,
+                max_ts_size: max_ts,
+                max_tb_size_y: 32,
+                ts_residual_coding_disabled: disable_ts_residual,
+                ts_residual_coding_rice_idx: 1,
+                ..CuToolFlags::default()
+            };
+            let mut info = LeafCuInfo {
+                cb_width: 64,
+                cb_height: 64,
+                ..LeafCuInfo::default()
+            };
+            let mut dec = ArithDecoder::new(&data).unwrap();
+            let mut ctx = LeafCuCtxs::init(26);
+            let mut residual = LeafCuResidual::default();
+            let mut reader = LeafCuReader::new(&mut dec, &mut ctx, tools);
+            reader
+                .decode_inter_transform_tree_tiled(&mut info, &mut residual, false)
+                .unwrap();
+            assert_eq!(residual.inter_tus.len(), 4);
+            for (i, tu) in residual.inter_tus.iter().enumerate() {
+                assert_eq!(tu.transform_skip_luma, max_ts == 32 && i == 3);
+                assert_eq!(tu.tu_y_coded, i == 0 || i == 3);
+                if tu.tu_y_coded {
+                    assert_eq!(tu.luma_levels, levels);
+                } else {
+                    assert!(tu.luma_levels.is_empty());
+                }
+            }
+            assert_eq!(dec.decode_terminate().unwrap(), 1);
+        }
+    }
 
     // === MPM candidate-list derivation tests (§8.4.2 eqs 210–240) ===
 

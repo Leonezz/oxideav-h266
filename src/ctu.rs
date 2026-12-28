@@ -6019,7 +6019,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
                 tile_info.tu_cr_coded_flag = tu.tu_cr_coded;
                 tile_info.tu_joint_cbcr_residual_flag = tu.joint_cbcr;
                 tile_info.tu_c_res_mode = tu.tu_c_res_mode;
-                tile_info.transform_skip_luma = false;
+                tile_info.transform_skip_luma = tu.transform_skip_luma;
                 tile_info.transform_skip_cb = tu.transform_skip_cb;
                 tile_info.transform_skip_cr = tu.transform_skip_cr;
                 tile_info.lfnst_idx = 0;
@@ -8296,7 +8296,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
                     &tu.luma_levels,
                     cu_qp_delta,
                     bit_depth,
-                    /*transform_skip=*/ false,
+                    tu.transform_skip_luma,
                     /*cu_chroma_qp_offset=*/ 0,
                     /*lmcs_chroma_var_scale=*/ None,
                     out,
