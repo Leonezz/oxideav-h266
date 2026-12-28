@@ -5351,6 +5351,78 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         Ok((cus, infos, residuals, mtt_log))
     }
 
+    /// §§7.3.11.9, 8.4.5.1 (248)–(250). Reconstruct each transform
+    /// block in syntax order at its own dimensions. The coding block
+    /// supplies the intra mode and QP, each TU supplies its own coded
+    /// flags, joint mode, transform skip and coefficients.
+    fn reconstruct_intra_tiles(
+        &mut self,
+        cu: &CtuCu,
+        info: &LeafCuInfo,
+        residual: &LeafCuResidual,
+        out: &mut PictureBuffer,
+        tree: TreeType,
+    ) -> Result<()> {
+        if residual.inter_tus.is_empty() {
+            return Err(Error::unsupported(format!(
+                "h266 reconstruct_leaf_cu: leaf CU {}x{} exceeds MaxTbSizeY={} \
+                 without parsed §7.3.11.9 tiles",
+                cu.cu.w,
+                cu.cu.h,
+                1u32 << self.max_tb_log2_size_y(),
+            )));
+        }
+        for tu in &residual.inter_tus {
+            let tile_cu = CtuCu {
+                ctu_addr_rs: cu.ctu_addr_rs,
+                cu: Cu {
+                    x: cu.cu.x + tu.x,
+                    y: cu.cu.y + tu.y,
+                    w: tu.w,
+                    h: tu.h,
+                    cqt_depth: cu.cu.cqt_depth,
+                    mtt_depth: cu.cu.mtt_depth,
+                },
+            };
+            let mut tile_info = *info;
+            tile_info.cb_width = tu.w;
+            tile_info.cb_height = tu.h;
+            tile_info.tu_y_coded_flag = tu.tu_y_coded;
+            tile_info.tu_cb_coded_flag = tu.tu_cb_coded;
+            tile_info.tu_cr_coded_flag = tu.tu_cr_coded;
+            tile_info.tu_joint_cbcr_residual_flag = tu.joint_cbcr;
+            tile_info.tu_c_res_mode = tu.tu_c_res_mode;
+            tile_info.transform_skip_luma = tu.transform_skip_luma;
+            tile_info.transform_skip_cb = tu.transform_skip_cb;
+            tile_info.transform_skip_cr = tu.transform_skip_cr;
+            tile_info.lfnst_idx = 0;
+            tile_info.mts_idx = 0;
+            let tile_res = LeafCuResidual {
+                luma_levels: tu.luma_levels.clone(),
+                cb_levels: tu.cb_levels.clone(),
+                cr_levels: tu.cr_levels.clone(),
+                ..LeafCuResidual::default()
+            };
+            if tree == TreeType::DualTreeChroma {
+                // The chroma-only reconstruction already marks both
+                // reconstructed planes without touching luma.
+                self.reconstruct_leaf_cu_dual_chroma(&tile_cu, &tile_info, &tile_res, out)?;
+                continue;
+            }
+            self.reconstruct_leaf_cu_with_tree(&tile_cu, &tile_info, &tile_res, out, tree)?;
+            // §8.7.5.1, eq. 1212: the next TB may already reference
+            // these samples. Only publish planes reconstructed here;
+            // the enclosing CU still owns the IBC buffer update.
+            let Cu { x, y, w, h, .. } = tile_cu.cu;
+            if tree == TreeType::DualTreeLuma {
+                self.mark_reconstructed_luma(x, y, w, h);
+            } else {
+                self.mark_reconstructed_rect(x, y, w, h);
+            }
+        }
+        Ok(())
+    }
+
     /// Reconstruct a DUAL_TREE_CHROMA leaf CU — the Cb + Cr planes only,
     /// through the same §8.4 / §8.7 chroma pipeline the single-tree path
     /// uses (`reconstruct_chroma_plane` handles CCLM / BDPCM-chroma /
@@ -5393,6 +5465,9 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
                 out,
                 TreeType::DualTreeChroma,
             );
+        }
+        if cu.cu.w.max(cu.cu.h) > 1u32 << self.max_tb_log2_size_y() {
+            return self.reconstruct_intra_tiles(cu, info, residual, out, TreeType::DualTreeChroma);
         }
         let bit_depth = self.sps.sps_bitdepth_minus8 as u32 + 8;
         // §8.7.4.1 eq. 1157 — predModeIntra for the chroma LFNST set:
@@ -5980,68 +6055,8 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             return Ok(());
         }
 
-        // r443 — §8.4.5.1 / §7.3.11.9: an intra CB exceeding
-        // `MaxTbSizeY` was parsed as tiled `transform_unit()` leaves
-        // (`residual.inter_tus`); reconstruct it by recursing per tile
-        // with a synthetic ≤MaxTbSizeY CU carrying that tile's CBFs /
-        // joint-CbCr mode / levels. The §8.4.5.1 recursion predicts
-        // each transform block at ITS dims with the CU's
-        // `predModeIntra`, and the per-tile availability marking makes
-        // the later tiles' reference reads see the earlier tiles —
-        // exactly the eq. 248 – 250 vertical-first halving order the
-        // parse used. Per-tile deblock records carry the per-TB coded
-        // flags the §8.8.3.2 transform-edge derivation wants.
         if cu.cu.w > tools.max_tb_size_y || cu.cu.h > tools.max_tb_size_y {
-            if residual.inter_tus.is_empty() {
-                return Err(Error::unsupported(format!(
-                    "h266 reconstruct_leaf_cu: leaf CU {}x{} exceeds MaxTbSizeY={} \
-                     without parsed §7.3.11.9 tiles",
-                    n_tb_w, n_tb_h, tools.max_tb_size_y,
-                )));
-            }
-            for tu in &residual.inter_tus {
-                let tile_cu = CtuCu {
-                    ctu_addr_rs: cu.ctu_addr_rs,
-                    cu: Cu {
-                        x: cu.cu.x + tu.x,
-                        y: cu.cu.y + tu.y,
-                        w: tu.w,
-                        h: tu.h,
-                        cqt_depth: cu.cu.cqt_depth,
-                        mtt_depth: cu.cu.mtt_depth,
-                    },
-                };
-                let mut tile_info = *info;
-                tile_info.cb_width = tu.w;
-                tile_info.cb_height = tu.h;
-                tile_info.tu_y_coded_flag = tu.tu_y_coded;
-                tile_info.tu_cb_coded_flag = tu.tu_cb_coded;
-                tile_info.tu_cr_coded_flag = tu.tu_cr_coded;
-                tile_info.tu_joint_cbcr_residual_flag = tu.joint_cbcr;
-                tile_info.tu_c_res_mode = tu.tu_c_res_mode;
-                tile_info.transform_skip_luma = tu.transform_skip_luma;
-                tile_info.transform_skip_cb = tu.transform_skip_cb;
-                tile_info.transform_skip_cr = tu.transform_skip_cr;
-                tile_info.lfnst_idx = 0;
-                tile_info.mts_idx = 0;
-                let tile_res = LeafCuResidual {
-                    luma_levels: tu.luma_levels.clone(),
-                    cb_levels: tu.cb_levels.clone(),
-                    cr_levels: tu.cr_levels.clone(),
-                    ..LeafCuResidual::default()
-                };
-                self.reconstruct_leaf_cu_with_tree(&tile_cu, &tile_info, &tile_res, out, tree)?;
-                // §8.7.5.1, eq. 1212: the next TB may already reference
-                // these samples. Only publish planes reconstructed here;
-                // the enclosing CU still owns the IBC buffer update.
-                let Cu { x, y, w, h, .. } = tile_cu.cu;
-                if tree == TreeType::DualTreeLuma {
-                    self.mark_reconstructed_luma(x, y, w, h);
-                } else {
-                    self.mark_reconstructed_rect(x, y, w, h);
-                }
-            }
-            return Ok(());
+            return self.reconstruct_intra_tiles(cu, info, residual, out, tree);
         }
 
         // 1./2. §8.4.5.2 reference generation + intra prediction.
@@ -18528,13 +18543,8 @@ mod tests {
         assert_eq!(out.cb.samples[8 * 64 + 0], 17);
     }
 
-    // VTM 24.0, 128x64 4:2:0, two synthetic vertical bars repeated
-    // with a +3 step in the final bar. Both the intra and IBC 64x64
-    // CUs have four 32x32 TUs. The IBC residual crosses x=96.
-    #[test]
-    fn max_tb32_intra_then_ibc_matches_vtm() {
+    fn check_vtm_hashes(stream: &[u8], expected: usize) {
         use crate::picture_hash::{PictureHashMethod, PictureHashStatus};
-        let stream = include_bytes!("../tests/data/vtm-max-tb32-ibc.vvc");
         let mut decoder = crate::stream::StreamDecoder::new();
         decoder.set_verify_picture_hash(true);
         let mut count = 0;
@@ -18547,7 +18557,26 @@ mod tests {
                 count += 1;
             })
             .unwrap();
-        assert_eq!(count, 1);
+        assert_eq!(count, expected);
+    }
+
+    // VTM 24.0, 128x64 4:2:0, two synthetic vertical bars repeated
+    // with a +3 step in the final bar. Both the intra and IBC 64x64
+    // CUs have four 32x32 TUs. The IBC residual crosses x=96.
+    #[test]
+    fn max_tb32_intra_then_ibc_matches_vtm() {
+        check_vtm_hashes(include_bytes!("../tests/data/vtm-max-tb32-ibc.vvc"), 1);
+    }
+
+    #[test]
+    fn dual_chroma_bdpcm_uses_coding_block_dimensions() {
+        // VTM 24.0, 128x128 4:2:0 WPP, QP 23. Repeated luma bars
+        // drive IBC on the right. A chroma impulse at (19,11) in
+        // every 32x32 CB falls in its second 16x16 TB. MaxTsSize=32
+        // produces vertical BDPCM in all four CBs and two following
+        // P pictures. With MaxTsSize=16 no CB has a BDPCM flag.
+        check_vtm_hashes(include_bytes!("../tests/data/vtm-dual-tb32-bdpcm-v.vvc"), 3);
+        check_vtm_hashes(include_bytes!("../tests/data/vtm-dual-tb32-ts16.vvc"), 1);
     }
 
     #[test]
