@@ -3351,16 +3351,25 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         Ok(())
     }
 
+    // H.266 §7.4.3.4 (54)–(56). Both the syntax walk and the
+    // implicit transform boundaries used by deblocking use this SPS.
+    fn max_tb_log2_size_y(&self) -> u32 {
+        if self
+            .sps
+            .partition_constraints
+            .max_luma_transform_size_64_flag
+        {
+            6
+        } else {
+            5
+        }
+    }
+
     /// Build a [`CuToolFlags`] snapshot from the parameter-set views
     /// for the leaf-CU reader. Derived values (`MaxTbSizeY` /
     /// `MinTbSizeY` / `MaxTsSize`) use the spec defaults:
     ///
     /// * `MaxTbSizeY = sps_max_luma_transform_size_64_flag ? 64 : 32`
-    ///   (we proxy this off the SPS tool flag directly; the
-    ///   `sps_max_luma_transform_size_64_flag` bit lives in
-    ///   `partition_constraints` and is not yet surfaced, so we use
-    ///   the conservative 64 value here until a Round-8 PR surfaces
-    ///   the flag explicitly).
     /// * `MinTbSizeY = 1 << 2 = 4` (§7.4.3.4 eq. 41).
     /// * `MaxTsSize = 1 << (log2_transform_skip_max_size_minus2 + 2)`.
     /// * `CtbSizeY = 1 << ctb_log2_size_y`.
@@ -3378,7 +3387,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             lfnst_enabled: tf.lfnst_enabled_flag,
             cclm_enabled: tf.cclm_enabled_flag,
             act: tf.act_enabled_flag,
-            max_tb_size_y: 64,
+            max_tb_size_y: 1 << self.max_tb_log2_size_y(),
             min_tb_size_y: 4,
             transform_skip_enabled: tf.transform_skip_enabled_flag,
             max_ts_size: max_ts,
@@ -4322,15 +4331,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         // tiling REGARDLESS of whether the CU carries residual: a
         // 128-wide skip CU still has TB boundaries at the MaxTbSizeY
         // grid (r450 — the §8.8.3.4 eq. 1231/1232 arm fires on them).
-        let max_tb_log2: u32 = if self
-            .sps
-            .partition_constraints
-            .max_luma_transform_size_64_flag
-        {
-            6
-        } else {
-            5
-        };
+        let max_tb_log2 = self.max_tb_log2_size_y();
         let max_tb = 1u32 << max_tb_log2;
         if residual.inter_tus.is_empty() && w <= max_tb && h <= max_tb {
             return None;
@@ -5990,16 +5991,15 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         // exactly the eq. 248 – 250 vertical-first halving order the
         // parse used. Per-tile deblock records carry the per-TB coded
         // flags the §8.8.3.2 transform-edge derivation wants.
-        if n_tb_w > 64 || n_tb_h > 64 {
+        if cu.cu.w > tools.max_tb_size_y || cu.cu.h > tools.max_tb_size_y {
             if residual.inter_tus.is_empty() {
                 return Err(Error::unsupported(format!(
-                    "h266 reconstruct_leaf_cu: leaf CU {}x{} exceeds MaxTbSizeY=64 \
+                    "h266 reconstruct_leaf_cu: leaf CU {}x{} exceeds MaxTbSizeY={} \
                      without parsed §7.3.11.9 tiles",
-                    n_tb_w, n_tb_h,
+                    n_tb_w, n_tb_h, tools.max_tb_size_y,
                 )));
             }
-            let tus = residual.inter_tus.clone();
-            for tu in &tus {
+            for tu in &residual.inter_tus {
                 let tile_cu = CtuCu {
                     ctu_addr_rs: cu.ctu_addr_rs,
                     cu: Cu {
@@ -6031,6 +6031,15 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
                     ..LeafCuResidual::default()
                 };
                 self.reconstruct_leaf_cu_with_tree(&tile_cu, &tile_info, &tile_res, out, tree)?;
+                // §8.7.5.1, eq. 1212: the next TB may already reference
+                // these samples. Only publish planes reconstructed here;
+                // the enclosing CU still owns the IBC buffer update.
+                let Cu { x, y, w, h, .. } = tile_cu.cu;
+                if tree == TreeType::DualTreeLuma {
+                    self.mark_reconstructed_luma(x, y, w, h);
+                } else {
+                    self.mark_reconstructed_rect(x, y, w, h);
+                }
             }
             return Ok(());
         }
@@ -6592,7 +6601,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             ciip: false,
             ibc: true,
             num_sb: None,
-            tu64: None,
+            tu64: self.tu64_map(residual, cb_w, cb_h),
             tb_split: None,
         });
         self.write_intra_block(x_cb, y_cb, cb_w, cb_h, false);
@@ -18517,6 +18526,68 @@ mod tests {
         // (no over-write past the CU's chroma footprint).
         assert_eq!(out.cb.samples[0 * 64 + 8], 17);
         assert_eq!(out.cb.samples[8 * 64 + 0], 17);
+    }
+
+    // VTM 24.0, 128x64 4:2:0, two synthetic vertical bars repeated
+    // with a +3 step in the final bar. Both the intra and IBC 64x64
+    // CUs have four 32x32 TUs. The IBC residual crosses x=96.
+    #[test]
+    fn max_tb32_intra_then_ibc_matches_vtm() {
+        use crate::picture_hash::{PictureHashMethod, PictureHashStatus};
+        let stream = include_bytes!("../tests/data/vtm-max-tb32-ibc.vvc");
+        let mut decoder = crate::stream::StreamDecoder::new();
+        decoder.set_verify_picture_hash(true);
+        let mut count = 0;
+        decoder
+            .decode_annex_b(stream, &mut |pic| {
+                assert_eq!(
+                    pic.hash_status,
+                    Some(PictureHashStatus::Match(PictureHashMethod::Md5))
+                );
+                count += 1;
+            })
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn max_tb32_luma_tiles_do_not_publish_chroma() {
+        let mut sps = dummy_sps(2, 128, 128);
+        sps.partition_constraints.qtbtt_dual_tree_intra_flag = true;
+        let pps = dummy_pps(128, 128, true);
+        let sh = intra_slice_header();
+        let layout = CtuLayout::from_sps_pps(&sps, &pps);
+        let data = [0; 32];
+        let mut walker = CtuWalker::begin_slice(&layout, &sps, &pps, &sh, 0, &data).unwrap();
+        let mut out = PictureBuffer::yuv420_filled(128, 128, 0);
+        for row in out.luma.samples.chunks_exact_mut(128).take(64) {
+            row[..64].fill(37);
+        }
+        walker.mark_reconstructed_luma(0, 0, 64, 64);
+        let cu = ibc_ccu(64, 0, 64, 64);
+        let info = LeafCuInfo {
+            tree: TreeType::DualTreeLuma,
+            x0: 64,
+            cb_width: 64,
+            cb_height: 64,
+            ..Default::default()
+        };
+        let mut residual = LeafCuResidual::default();
+        for (x, y) in [(0, 0), (32, 0), (0, 32), (32, 32)] {
+            residual.inter_tus.push(crate::leaf_cu::InterTu {
+                x,
+                y,
+                w: 32,
+                h: 32,
+                ..Default::default()
+            });
+        }
+        walker
+            .reconstruct_leaf_cu(&cu, &info, &residual, &mut out)
+            .unwrap();
+        // The right TB reads its predecessor instead of substituting 128.
+        assert_eq!(out.luma.samples[96], 37);
+        assert!(!walker.avail_chroma.iter().any(|&v| v));
     }
 
     /// r412 regression pin — §6.4.4 decode-order reference
