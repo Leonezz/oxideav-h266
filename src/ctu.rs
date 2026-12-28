@@ -12860,6 +12860,27 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         }
     }
 
+    /// Start reconstruction of one CTU at its zero-based ordinal within
+    /// the current slice (§6.5.1), in decoding order. Call this once before
+    /// reconstructing its leaves when a separate reader owns the syntax.
+    /// Applies the same neighbour availability and row-start state as
+    /// `decode_picture_into`. Does not read CABAC bins or apply filters.
+    pub fn begin_reconstruction_ctu(&mut self, index: u32) -> Result<CtuPos> {
+        self.prepare_tile_walk()?;
+        let rs = match &self.tile_walk {
+            Some(tw) => *tw.slice_ctbs.get(index as usize).ok_or_else(|| {
+                Error::invalid("h266 reconstruction: CTU index outside current slice")
+            })?,
+            None => index,
+        };
+        if rs >= self.layout.pic_size_in_ctbs_y() {
+            return Err(Error::invalid("h266 reconstruction: CTU outside picture"));
+        }
+        let ctu = self.ctu_pos_from_rs(rs);
+        self.begin_ctu(&ctu);
+        Ok(ctu)
+    }
+
     /// r429 — per-CTU walk prologue: install the §6.4.4 availability
     /// region (current tile rectangle + WPP column cap) on the walker
     /// and its neighbour stores, track the tile index for the §8.7.1
@@ -14026,6 +14047,49 @@ mod tests {
         walker.verify_entry_point_boundary(7).unwrap();
     }
 
+    #[test]
+    fn split_reconstruction_uses_slice_order_without_consuming_cabac() {
+        let mut sps = dummy_sps(2, 480, 240);
+        sps.sps_entropy_coding_sync_enabled_flag = true;
+        let mut pps = dummy_pps(480, 240, false);
+        pps.pps_rect_slice_flag = true;
+        pps.pps_single_slice_per_subpic_flag = true;
+        pps.partition = Some(crate::pps::PicPartition {
+            log2_ctu_size_minus5: 2,
+            explicit_col_widths: vec![2],
+            explicit_row_heights: vec![2],
+            col_width_ctbs: vec![2, 2],
+            row_height_ctbs: vec![2],
+            num_tile_columns: 2,
+            num_tile_rows: 1,
+            num_tiles_in_pic: 2,
+            num_slices_in_pic: 1,
+            num_slices_in_subpic: vec![1],
+            ..Default::default()
+        });
+        let sh = intra_slice_header();
+        let layout = CtuLayout::from_sps_pps(&sps, &pps);
+        let data = [0u8; 8];
+        let mut walker = CtuWalker::begin_slice(&layout, &sps, &pps, &sh, 0, &data).unwrap();
+        let bits = walker.arith_bits_consumed();
+        for (index, rs) in [0, 1, 4, 5, 2, 3, 6, 7].into_iter().enumerate() {
+            let pos = walker.begin_reconstruction_ctu(index as u32).unwrap();
+            assert_eq!(pos, walker.ctu_pos_from_rs(rs));
+            assert_eq!(walker.arith_bits_consumed(), bits);
+            if rs == 6 {
+                assert!(walker.nb_in_region(383, 0));
+                assert!(!walker.nb_in_region(384, 0));
+                assert!(!walker.nb_in_region(255, 0));
+            } else if rs == 7 {
+                assert_eq!((pos.width_luma, pos.height_luma), (96, 112));
+                assert!(walker.nb_in_region(384, 0));
+            }
+        }
+        assert!(walker.begin_reconstruction_ctu(8).is_err());
+        assert_eq!(walker.arith_bits_consumed(), bits);
+        assert!(walker.nb_in_region(384, 0));
+    }
+
     /// r429 — WPP (no tiles): the walk plan exists, and the §6.4.4
     /// column cap blocks any neighbour right of the current CTB
     /// column.
@@ -14055,8 +14119,9 @@ mod tests {
         let mut walker2 = CtuWalker::begin_slice(&layout2, &sps2, &pps, &sh, 0, &data).unwrap();
         walker2.prepare_tile_walk().unwrap();
         assert!(walker2.tile_walk.is_none());
-        let ctu2 = walker2.ctu_pos_from_rs(5);
-        walker2.begin_ctu(&ctu2);
+        assert!(walker2.begin_reconstruction_ctu(u32::MAX).is_err());
+        let ctu2 = walker2.begin_reconstruction_ctu(5).unwrap();
+        assert_eq!(ctu2.ctu_addr_rs, 5);
         assert_eq!(walker2.region_col_cap, u32::MAX);
         assert!(walker2.nb_in_region(511, 0));
     }
@@ -20082,7 +20147,11 @@ mod tests {
         assert_eq!(walker.hmvp_table().len(), 1);
         assert_eq!(walker.ibc.as_ref().unwrap().hmvp.len(), 1);
 
-        walker.on_ctu_row_start();
+        // An invalid ordinal must not reset either table.
+        assert!(walker.begin_reconstruction_ctu(2).is_err());
+        assert_eq!(walker.hmvp_table().len(), 1);
+        assert_eq!(walker.ibc.as_ref().unwrap().hmvp.len(), 1);
+        walker.begin_reconstruction_ctu(1).unwrap();
 
         assert_eq!(
             walker.hmvp_table().len(),
