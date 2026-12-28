@@ -9050,6 +9050,43 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         ([top_left, top_right, bottom_left], full)
     }
 
+    /// §8.5.5.2 steps 3–5. Query the inherited A and B merge candidates
+    /// in list order, using the same already reconstructed neighbours as
+    /// sub-block merge. Both candidates are unavailable with affine off.
+    ///
+    /// The coordinates and dimensions are in luma samples. Reject an
+    /// out-of-picture block or invalid sub-block merge dimensions before
+    /// computing the signed neighbour positions.
+    pub fn inherited_affine_merge_candidates(
+        &self,
+        xcb: i32,
+        ycb: i32,
+        cb_w: u32,
+        cb_h: u32,
+    ) -> Result<[crate::affine_merge::InheritedAffineCandidate; 2]> {
+        let valid = |start: i32, size: u32, limit: u32| {
+            start >= 0
+                && (8..=self.layout.ctb_size_y).contains(&size)
+                && size.is_power_of_two()
+                && start
+                    .checked_add_unsigned(size)
+                    .is_some_and(|end| end as u32 <= limit)
+        };
+        if !valid(xcb, cb_w, self.layout.pic_width_luma)
+            || !valid(ycb, cb_h, self.layout.pic_height_luma)
+        {
+            return Err(Error::invalid("h266 subblock merge: invalid CU geometry"));
+        }
+        if !self.sps.tool_flags.affine_enabled_flag {
+            return Ok(Default::default());
+        }
+        let n = crate::affine_merge::affine_neighbour_positions(xcb, ycb, cb_w, cb_h);
+        Ok([
+            self.derive_inherited_affine_merge_side(&[n.a0, n.a1], xcb, ycb, cb_w, cb_h),
+            self.derive_inherited_affine_merge_side(&[n.b0, n.b1, n.b2], xcb, ycb, cb_w, cb_h),
+        ])
+    }
+
     /// §8.5.5.2 step 4 / step 5 — build an inherited affine-merge
     /// candidate (`A` or `B`) from one ordered side scan.
     ///
@@ -10433,32 +10470,9 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         let cb_w = cu.cu.w;
         let cb_h = cu.cu.h;
 
-        // §8.5.5.2 step 4 / 5 — inherited A (A0 → A1) + inherited B
-        // (B0 → B1 → B2).
-        let a_positions = [
-            (xcb - 1, ycb + cb_h as i32),     // A0 (eq. 674)
-            (xcb - 1, ycb + cb_h as i32 - 1), // A1 (eq. 675)
-        ];
-        let b_positions = [
-            (xcb + cb_w as i32, ycb - 1),     // B0 (eq. 677)
-            (xcb + cb_w as i32 - 1, ycb - 1), // B1 (eq. 678)
-            (xcb - 1, ycb - 1),               // B2 (eq. 679)
-        ];
-        // §8.5.5.2 steps 3 – 6 run ONLY when sps_affine_enabled_flag
-        // == 1: with affine off (SbTMVP-only wires) the list holds the
-        // SbCol candidate plus eqs. 686 – 696 zero-MV pads — no
-        // inherited / constructed candidates exist.
+        let [inherited_a, inherited_b] =
+            self.inherited_affine_merge_candidates(xcb, ycb, cb_w, cb_h)?;
         let affine_on = self.sps.tool_flags.affine_enabled_flag;
-        let inherited_a = if affine_on {
-            self.derive_inherited_affine_merge_side(&a_positions, xcb, ycb, cb_w, cb_h)
-        } else {
-            crate::affine_merge::InheritedAffineCandidate::default()
-        };
-        let inherited_b = if affine_on {
-            self.derive_inherited_affine_merge_side(&b_positions, xcb, ycb, cb_w, cb_h)
-        } else {
-            crate::affine_merge::InheritedAffineCandidate::default()
-        };
 
         // §8.5.5.2 step 6 + §8.5.5.6 — constructed Const1..6. Corners
         // 0 / 1 / 2 read the regular per-list motion field at the cascade
@@ -16101,6 +16115,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn inherited_affine_merge_checks_geometry_before_computing_neighbours() {
+        let mut sps = dummy_sps(1, 64, 64);
+        sps.tool_flags.affine_enabled_flag = false;
+        let pps = dummy_pps(64, 64, true);
+        let layout = CtuLayout::from_sps_pps(&sps, &pps);
+        let mut sh = intra_slice_header();
+        sh.sh_slice_type = SliceType::B;
+        let walker = CtuWalker::begin_slice(&layout, &sps, &pps, &sh, 0, &[0; 32]).unwrap();
+        let query = |x, y, w, h| walker.inherited_affine_merge_candidates(x, y, w, h);
+        assert!(query(56, 56, 8, 8).unwrap().iter().all(|c| !c.available));
+        for (start, size) in [
+            (i32::MIN, 8),
+            (-1, 8),
+            (i32::MAX, 8),
+            (60, 8),
+            (0, 0),
+            (0, 4),
+            (0, 12),
+            (0, 1 << 31),
+            (0, u32::MAX),
+        ] {
+            assert!(query(start, 0, size, 8).is_err());
+            assert!(query(0, start, 8, size).is_err());
+        }
+    }
+
     /// §8.5.5.2 affine sub-block MERGE to pixels — an affine neighbour
     /// CB is stored at the left of the current CU, then a merge CU with
     /// `general_merge_flag == 1` + `merge_subblock_flag == 1` +
@@ -16179,6 +16220,15 @@ mod tests {
                 &mut out0,
             )
             .expect("neighbour affine CB recon");
+
+        let [a, b] = walker
+            .inherited_affine_merge_candidates(16, 16, 16, 16)
+            .unwrap();
+        assert!(a.available && !b.available);
+        let [left, above] = walker
+            .inherited_affine_merge_candidates(0, 32, 16, 16)
+            .unwrap();
+        assert!(!left.available && above.available);
 
         // ---- Affine-AMVP reference CU at (16, 16): zero MVDs, mvp 0 ---
         // Lands on the inherited CPMVs (the §8.5.5.7 A-scan picks the
@@ -16282,6 +16332,8 @@ mod tests {
         );
         let stored = stored.unwrap();
         assert!(stored.pred_flag_l0 && !stored.pred_flag_l1);
+        assert_eq!(stored.cpmvs_l0.cpmvs, a.cand.cpmvs_l0.cpmvs);
+        assert_eq!(stored.ref_idx_l0, a.cand.ref_idx_l0);
     }
 
     /// §8.5.5.2 step 9 — when no inherited / constructed / SbCol
