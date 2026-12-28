@@ -6025,7 +6025,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
                 tu_cb_coded: info.tu_cb_coded_flag,
                 tu_cr_coded: info.tu_cr_coded_flag,
                 bdpcm_luma: info.intra_bdpcm_luma,
-                bdpcm_chroma: false,
+                bdpcm_chroma: info.intra_bdpcm_chroma,
                 qp_c: self.deblock_chroma_qps(
                     qp_y.clamp(0, 63),
                     info.cu_chroma_qp_offset_flag,
@@ -6351,7 +6351,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             tu_cb_coded: info.tu_cb_coded_flag,
             tu_cr_coded: info.tu_cr_coded_flag,
             bdpcm_luma: info.intra_bdpcm_luma,
-            bdpcm_chroma: false,
+            bdpcm_chroma: info.intra_bdpcm_chroma,
             qp_c: self.deblock_chroma_qps(
                 qp_y.clamp(0, 63),
                 info.cu_chroma_qp_offset_flag,
@@ -18645,6 +18645,16 @@ mod tests {
     }
 
     #[test]
+    fn single_tree_bdpcm_flags_reach_chroma_deblocking() {
+        // VTM 24.0, 128x128 4:2:0 WPP, QP 23. Repeated luma bars
+        // with one chroma impulse per 32x32 block and a step at x=32.
+        // The two lower CUs use horizontal and vertical BDPCM. Their
+        // shared chroma edge has bS=0 (§8.8.3.5). Filtering it changes
+        // 197 samples in each chroma plane and both following P pictures.
+        check_vtm_hashes(include_bytes!("../tests/data/vtm-bdpcm-edge.vvc"), 3);
+    }
+
+    #[test]
     fn max_tb32_luma_tiles_do_not_publish_chroma() {
         let mut sps = dummy_sps(2, 128, 128);
         sps.partition_constraints.qtbtt_dual_tree_intra_flag = true;
@@ -19170,7 +19180,8 @@ mod tests {
     #[test]
     fn reconstruct_leaf_cu_isp_hor_split_runs_pipeline() {
         use crate::leaf_cu::{IspSplitType, LeafCuLumaSubpart};
-        let sps = dummy_sps(2, 128, 128);
+        let mut sps = dummy_sps(2, 128, 128);
+        sps.tool_flags.bdpcm_enabled_flag = true;
         let pps = dummy_pps(128, 128, true);
         let sh = intra_slice_header();
         let layout = CtuLayout::from_sps_pps(&sps, &pps);
@@ -19193,6 +19204,8 @@ mod tests {
             cb_width: 16,
             cb_height: 16,
             isp_split: IspSplitType::HorSplit,
+            intra_bdpcm_chroma: true,
+            intra_pred_mode_c: crate::leaf_cu::INTRA_ANGULAR18,
             intra_pred_mode_y: INTRA_PLANAR,
             ..LeafCuInfo::default()
         };
@@ -19216,6 +19229,9 @@ mod tests {
         walker
             .reconstruct_leaf_cu(&ccu, &info, &residual, &mut out)
             .expect("ISP HOR split path should succeed");
+        // ISP splits only the luma transform. The combined CU still
+        // carries its independent chroma flag to the filter.
+        assert!(walker.deblock_cus.last().unwrap().bdpcm_chroma);
         // At the picture edge, the first partition reads mid-grey
         // (10-bit 1<<9 = 512 → u16 128) substitution for both above
         // and left. Each subsequent partition reads its top row
