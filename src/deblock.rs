@@ -402,7 +402,7 @@ impl TbSplit {
 
 /// r447 — per-4×4-luma-cell motion snapshot the §8.8.3.5 boundary
 /// strength derivation reads: prediction flags, the *resolved reference
-/// POCs* (NOTE 1 — reference identity, not list/index position), and
+/// POCs and layers* (NOTE 1 — reference identity, not list/index position), and
 /// the (unrefined, per the §8.5.1 NOTE) motion vectors in 1/16-luma
 /// units. For a MODE_IBC cell the block vector sits in `mv_l0` with
 /// both pred flags 0 (eqs. 1111 – 1118).
@@ -412,6 +412,9 @@ pub struct DeblockMvCell {
     pub pred_l1: bool,
     pub poc_l0: i32,
     pub poc_l1: i32,
+    /// Reference layer, zero for single-layer pictures.
+    pub layer_id_l0: u8,
+    pub layer_id_l1: u8,
     pub mv_l0: (i32, i32),
     pub mv_l1: (i32, i32),
 }
@@ -1396,29 +1399,31 @@ fn bs_motion_rule(p: DeblockMvCell, q: DeblockMvCell) -> bool {
     let diff_ge8 =
         |a: (i32, i32), b: (i32, i32)| -> bool { (a.0 - b.0).abs() >= 8 || (a.1 - b.1).abs() >= 8 };
     if np == 1 {
-        let (p_poc, p_mv) = if p.pred_l0 {
-            (p.poc_l0, p.mv_l0)
+        let (p_ref, p_mv) = if p.pred_l0 {
+            ((p.poc_l0, p.layer_id_l0), p.mv_l0)
         } else {
-            (p.poc_l1, p.mv_l1)
+            ((p.poc_l1, p.layer_id_l1), p.mv_l1)
         };
-        let (q_poc, q_mv) = if q.pred_l0 {
-            (q.poc_l0, q.mv_l0)
+        let (q_ref, q_mv) = if q.pred_l0 {
+            ((q.poc_l0, q.layer_id_l0), q.mv_l0)
         } else {
-            (q.poc_l1, q.mv_l1)
+            ((q.poc_l1, q.layer_id_l1), q.mv_l1)
         };
         // Different reference pictures (by identity, list-agnostic).
-        if p_poc != q_poc {
+        if p_ref != q_ref {
             return true;
         }
         return diff_ge8(p_mv, q_mv);
     }
     // np == nq == 2. Reference multiset comparison first.
-    let same_ordered = p.poc_l0 == q.poc_l0 && p.poc_l1 == q.poc_l1;
-    let same_swapped = p.poc_l0 == q.poc_l1 && p.poc_l1 == q.poc_l0;
+    let same_ordered = (p.poc_l0, p.layer_id_l0) == (q.poc_l0, q.layer_id_l0)
+        && (p.poc_l1, p.layer_id_l1) == (q.poc_l1, q.layer_id_l1);
+    let same_swapped = (p.poc_l0, p.layer_id_l0) == (q.poc_l1, q.layer_id_l1)
+        && (p.poc_l1, p.layer_id_l1) == (q.poc_l0, q.layer_id_l0);
     if !(same_ordered || same_swapped) {
         return true;
     }
-    if p.poc_l0 != p.poc_l1 {
+    if (p.poc_l0, p.layer_id_l0) != (p.poc_l1, p.layer_id_l1) {
         // Two different reference pictures on each side — compare the
         // MVs per reference picture.
         if same_ordered && (diff_ge8(p.mv_l0, q.mv_l0) || diff_ge8(p.mv_l1, q.mv_l1)) {
@@ -2487,6 +2492,55 @@ fn chroma_strong_apply_h(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inter_layer_boundary_uses_picture_identity_even_at_equal_poc() {
+        let l0 = DeblockMvCell {
+            pred_l0: true,
+            layer_id_l0: 2,
+            ..Default::default()
+        };
+        let l1 = DeblockMvCell {
+            pred_l1: true,
+            layer_id_l1: 2,
+            ..Default::default()
+        };
+        assert!(!bs_motion_rule(l0, l1));
+        assert!(bs_motion_rule(
+            l0,
+            DeblockMvCell {
+                layer_id_l1: 0,
+                ..l1
+            }
+        ));
+        let pair = DeblockMvCell {
+            pred_l1: true,
+            mv_l0: (8, 0),
+            ..l0
+        };
+        let swapped = DeblockMvCell {
+            pred_l0: true,
+            mv_l1: (8, 0),
+            ..l1
+        };
+        assert!(!bs_motion_rule(pair, swapped));
+        // Swapping the references without swapping their MVs changes the prediction.
+        assert!(bs_motion_rule(
+            pair,
+            DeblockMvCell {
+                layer_id_l0: 0,
+                layer_id_l1: 2,
+                ..pair
+            }
+        ));
+        assert!(bs_motion_rule(
+            pair,
+            DeblockMvCell {
+                layer_id_l1: 2,
+                ..pair
+            }
+        ));
+    }
 
     /// Table 43: spot-check β′ at the documented breakpoints (Q = 16
     /// → 6, Q = 32 → 26, Q = 50 → 62, Q = 63 → 88).
