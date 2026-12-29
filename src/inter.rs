@@ -298,6 +298,27 @@ impl MotionField {
         self.field[(by * self.blocks_w + bx) as usize]
     }
 
+    /// §8.5.5.2 inter neighbour for subblock merge, in luma samples.
+    /// Both the collocated displacement and the affine corner cascade
+    /// exclude neighbours within the current parallel merge region.
+    pub fn subblock_neighbour(
+        &self,
+        (x, y): (i32, i32),
+        (nx, ny): (i32, i32),
+        log2_parallel_merge_level: u32,
+    ) -> MvField {
+        let par = log2_parallel_merge_level;
+        if par >= i32::BITS || (x >> par == nx >> par && y >> par == ny >> par) {
+            return MvField::UNAVAILABLE;
+        }
+        let nb = self.get_at_luma(nx, ny);
+        if nb.available && nb.mode_inter {
+            nb
+        } else {
+            MvField::UNAVAILABLE
+        }
+    }
+
     /// Write the same MvField into every 4x4 block touched by the
     /// rectangle `[x, x+w) x [y, y+h)` (luma units). Out-of-bounds
     /// writes are clipped silently — the caller is responsible for

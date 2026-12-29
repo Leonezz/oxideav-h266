@@ -9880,16 +9880,8 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
     /// §8.5.5.2 applies the same §6.4.4 inter-mode and parallel merge
     /// region tests to the SbCol displacement and constructed corners.
     fn subblock_neighbour(&self, xcb: i32, ycb: i32, xnb: i32, ynb: i32) -> MvField {
-        let par = self.log2_par_mrg_level;
-        if (xcb >> par) == (xnb >> par) && (ycb >> par) == (ynb >> par) {
-            return MvField::UNAVAILABLE;
-        }
-        let nb = self.motion_field.get_at_luma(xnb, ynb);
-        if nb.mode_inter {
-            nb
-        } else {
-            MvField::UNAVAILABLE
-        }
+        self.motion_field
+            .subblock_neighbour((xcb, ycb), (xnb, ynb), self.log2_par_mrg_level)
     }
 
     /// §8.5.5.6 — read one constructed-merge corner's full per-list
