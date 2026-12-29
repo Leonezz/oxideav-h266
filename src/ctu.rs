@@ -4794,12 +4794,17 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
     /// chroma reconstruction. Reconstructing the node's luma before its
     /// chroma tree parses is also what makes CCLM work: the §8.4.5.2.14
     /// predictor reads the reconstructed collocated luma.
-    fn decode_dual_tree_ctu(&mut self, ctu: &CtuPos, out: &mut PictureBuffer) -> Result<()> {
+    fn decode_dual_tree_ctu(
+        &mut self,
+        ctu: &CtuPos,
+        out: &mut PictureBuffer,
+        visit: &mut impl FnMut(&Self, &CtuCu, &LeafCuInfo, &LeafCuResidual),
+    ) -> Result<()> {
         if ctu.width_luma == 0 || ctu.height_luma == 0 {
             return Ok(());
         }
         let ctb = self.layout.ctb_size_y;
-        self.decode_dual_tree_node(ctu.ctu_addr_rs, ctu.x0, ctu.y0, ctb, out)
+        self.decode_dual_tree_node(ctu.ctu_addr_rs, ctu.x0, ctu.y0, ctb, out, visit)
     }
 
     /// One `dual_tree_implicit_qt_split` node (§7.3.11.2). `cb_size` is
@@ -4814,6 +4819,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         y0: u32,
         cb_size: u32,
         out: &mut PictureBuffer,
+        visit: &mut impl FnMut(&Self, &CtuCu, &LeafCuInfo, &LeafCuResidual),
     ) -> Result<()> {
         let pic_w = self.layout.pic_width_luma;
         let pic_h = self.layout.pic_height_luma;
@@ -4840,15 +4846,15 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             let half = cb_size / 2;
             let x1 = x0 + half;
             let y1 = y0 + half;
-            self.decode_dual_tree_node(ctu_addr_rs, x0, y0, half, out)?;
+            self.decode_dual_tree_node(ctu_addr_rs, x0, y0, half, out, visit)?;
             if x1 < pic_w {
-                self.decode_dual_tree_node(ctu_addr_rs, x1, y0, half, out)?;
+                self.decode_dual_tree_node(ctu_addr_rs, x1, y0, half, out, visit)?;
             }
             if y1 < pic_h {
-                self.decode_dual_tree_node(ctu_addr_rs, x0, y1, half, out)?;
+                self.decode_dual_tree_node(ctu_addr_rs, x0, y1, half, out, visit)?;
             }
             if x1 < pic_w && y1 < pic_h {
-                self.decode_dual_tree_node(ctu_addr_rs, x1, y1, half, out)?;
+                self.decode_dual_tree_node(ctu_addr_rs, x1, y1, half, out, visit)?;
             }
             return Ok(());
         }
@@ -4891,6 +4897,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             // §8.7.5.1 eq. 1212 — luma-tree CUs mark the luma plane
             // only; the sibling chroma tree marks the chroma planes.
             self.mark_reconstructed_luma(ccu.cu.x, ccu.cu.y, ccu.cu.w, ccu.cu.h);
+            visit(self, ccu, info, residual);
         }
 
         // ---- DUAL_TREE_CHROMA ----------------------------------------------
@@ -5103,6 +5110,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
                         .with_tree_type(TreeType::DualTreeLuma)
                         .with_palette_predictor(&mut self.palette_pred);
                     reader.decode(&mut info, &mut residual, &neigh)?;
+                    info.tree = TreeType::DualTreeLuma;
                     // r418-shape QG fold (§7.4.11.8 + §8.7.1 eq. 1120).
                     if self.pps.pps_cu_qp_delta_enabled_flag {
                         if info.cu_qp_delta_read {
@@ -12954,11 +12962,21 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         Ok(())
     }
 
-    /// Walk every CTU in the slice and reconstruct each leaf CU into
-    /// `out`. Returns the picture buffer once filled. This is the
-    /// "decode an IDR" entry point — it ties together the partition
-    /// walker, syntax reader, and reconstruction stages above.
+    /// Reconstruct all CTUs of the current slice into `out`.
     pub fn decode_picture_into(&mut self, out: &mut PictureBuffer) -> Result<()> {
+        self.decode_picture_into_observed(out, |_, _, _, _| {})
+    }
+
+    /// Reconstruct the current slice, observing each coding unit containing
+    /// luma immediately after its reconstruction, before in-loop filtering.
+    /// Coordinates are picture-relative. The active slice's motion field
+    /// and reference lists are available through the read-only walker.
+    /// Observations are provisional until the slice completes successfully.
+    pub fn decode_picture_into_observed(
+        &mut self,
+        out: &mut PictureBuffer,
+        mut visit: impl FnMut(&Self, &CtuCu, &LeafCuInfo, &LeafCuResidual),
+    ) -> Result<()> {
         // §8.7.5 — a slice that signals `sh_lmcs_used_flag` reconstructs
         // its luma in the mapped domain; decoding it without the
         // `ph_lmcs_aps_id`-referenced APS payload would silently produce
@@ -13066,11 +13084,14 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
                 )?;
             }
             if dual_tree {
-                self.decode_dual_tree_ctu(ctu, out)?;
+                self.decode_dual_tree_ctu(ctu, out, &mut visit)?;
             } else {
                 let (cus, infos, residuals) = self.decode_ctu_full(ctu)?;
                 for ((ccu, info), residual) in cus.iter().zip(infos.iter()).zip(residuals.iter()) {
                     self.reconstruct_leaf_cu(ccu, info, residual, out)?;
+                    if info.tree != TreeType::DualTreeChroma {
+                        visit(self, ccu, info, residual);
+                    }
                 }
             }
             // r429 — §7.3.11.1 tail: WPP context storage, the
@@ -17665,9 +17686,15 @@ mod tests {
         let mut walker = CtuWalker::begin_slice(&layout, &sps, &pps, &sh, 0, &data)
             .expect("dual-tree SPS must be accepted since r391");
         let mut out = PictureBuffer::yuv420_filled(128, 128, 0);
+        let mut samples = 0;
         walker
-            .decode_picture_into(&mut out)
+            .decode_picture_into_observed(&mut out, |_, cu, info, _| {
+                assert_eq!(info.tree, TreeType::DualTreeLuma);
+                assert_eq!((cu.cu.x, cu.cu.y), (info.x0, info.y0));
+                samples += cu.cu.w * cu.cu.h;
+            })
             .expect("dual-tree I-picture decode");
+        assert_eq!(samples, 128 * 128);
         // Luma: painted by the DUAL_TREE_LUMA walk.
         let mut luma_painted = 0usize;
         for v in &out.luma.samples {
