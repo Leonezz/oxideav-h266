@@ -26,8 +26,6 @@ use std::sync::Arc;
 
 use oxideav_core::{ColorSignal, Error, Result, TransferCharacteristics};
 
-use crate::alf::AlfApsBinding;
-use crate::alf_syntax::AlfSyntaxConfig;
 use crate::aps::{AlfApsData, ApsParamsType, parse_aps};
 use crate::ctu::{CtuLayout, CtuWalker};
 use crate::inter::{ExplicitWpTables, MotionField, ReferencePicture};
@@ -1148,68 +1146,14 @@ impl StreamDecoder {
             sps.bit_depth_y(),
         );
 
-        // All active slices share one ALF binding. An inactive
-        // first or last slice omits its APS references.
-        let active = pic
-            .slices
-            .iter()
-            .find(|sh| sh.sh_alf_enabled_flag)
-            .unwrap_or(sh0);
-        let luma_slots: Vec<Option<&AlfApsData>> = active
-            .sh_alf_aps_id_luma
-            .iter()
-            .map(|id| self.alf_apss.get(id))
-            .collect();
-        let binding = AlfApsBinding {
-            luma_apses: &luma_slots,
-            chroma_aps: if active.sh_alf_cb_enabled_flag || active.sh_alf_cr_enabled_flag {
-                self.alf_apss.get(&active.sh_alf_aps_id_chroma)
-            } else {
-                None
-            },
-            cc_cb_aps: if active.sh_alf_cc_cb_enabled_flag {
-                self.alf_apss.get(&active.sh_alf_cc_cb_aps_id)
-            } else {
-                None
-            },
-            cc_cr_aps: if active.sh_alf_cc_cr_enabled_flag {
-                self.alf_apss.get(&active.sh_alf_cc_cr_aps_id)
-            } else {
-                None
-            },
-        };
+        // Bind only this picture's active slots. Each slice derives its
+        // own CABAC counts and filter selections from its ordered IDs.
+        walker.bind_alf_slots(self.alf_apss.iter().map(|(&id, data)| (id, data)))?;
         // §8.3.2 / §8.3.3. Inactive entries also affect retention.
         let mut retained = std::collections::BTreeMap::new();
         for (i, sh) in pic.slices.iter().enumerate() {
             if i > 0 {
                 walker.continue_slice(sh, ph.ph_qp_delta, &cabacs[i])?;
-            }
-            // §7.3.11.2. An enabled slice after a disabled one
-            // needs fresh CTB-prefix contexts and APS-derived counts.
-            if sh.sh_alf_enabled_flag {
-                let chroma_aps = self.alf_apss.get(&sh.sh_alf_aps_id_chroma);
-                let cc_cb_aps = self.alf_apss.get(&sh.sh_alf_cc_cb_aps_id);
-                let cc_cr_aps = self.alf_apss.get(&sh.sh_alf_cc_cr_aps_id);
-                walker.set_alf_decode(AlfSyntaxConfig {
-                    alf_enabled: true,
-                    cb_enabled: sh.sh_alf_cb_enabled_flag,
-                    cr_enabled: sh.sh_alf_cr_enabled_flag,
-                    cc_cb_enabled: sh.sh_alf_cc_cb_enabled_flag,
-                    cc_cr_enabled: sh.sh_alf_cc_cr_enabled_flag,
-                    sh_num_alf_aps_ids_luma: sh.sh_num_alf_aps_ids_luma,
-                    alf_chroma_num_alt_filters_minus1: chroma_aps
-                        .map(|a| a.alf_chroma_num_alt_filters_minus1 as u8)
-                        .unwrap_or(0),
-                    alf_cc_cb_filters_signalled_minus1: cc_cb_aps
-                        .map(|a| a.cc_cb_coeff.len().saturating_sub(1) as u8)
-                        .unwrap_or(0),
-                    alf_cc_cr_filters_signalled_minus1: cc_cr_aps
-                        .map(|a| a.cc_cr_coeff.len().saturating_sub(1) as u8)
-                        .unwrap_or(0),
-                    chroma_format_idc: sps.sps_chroma_format_idc as u32,
-                    slice_type: sh.sh_slice_type,
-                    sh_cabac_init_flag: sh.sh_cabac_init_flag,
-                });
             }
             // §7.4.8 (123–124, 133–134). Each slice selects its own
             // quantization-group limits from the shared picture header.
@@ -1324,7 +1268,7 @@ impl StreamDecoder {
                     // Run the §8.8 filters over what was decoded so the
                     // dump compares exactly (away from the desync) with
                     // a post-filter oracle.
-                    let _ = walker.apply_in_loop_filters_with_alf(&mut out, &binding);
+                    let _ = walker.apply_in_loop_filters(&mut out);
                     let mut raw: Vec<u8> = Vec::new();
                     for p in [&out.luma, &out.cb, &out.cr] {
                         for y in 0..p.height {
@@ -1370,7 +1314,7 @@ impl StreamDecoder {
             let _ = std::fs::write(format!("{dir}/prefilter_cvs{cvs}_poc{poc}.yuv"), raw);
         }
         if crate::dbg_env::var_os("H266_DBG_NO_LF").is_none() {
-            walker.apply_in_loop_filters_with_alf(&mut out, &binding)?;
+            walker.apply_in_loop_filters(&mut out)?;
         }
 
         let motion = walker.motion_field_for_temporal();
@@ -1561,4 +1505,41 @@ fn check_pps_against_sps(sps: &SeqParameterSet, pps: &PicParameterSet) -> Result
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // VTM 24.0 lowdelay_P, QP 28, 128x64 8-bit 4:2:0, CTU 64,
+    // SliceLevelAlf=1, CCALF=1, TMVP=1, WPP/RPR/LMCS disabled.
+    // Join independent single-tile subpictures from two synthetic
+    // moving gradients with identical SPS, PPS and PH. Renumber the
+    // right APS and SH references from 7 to 6, leaving CABAC intact.
+    // Only the right slice enables CC-ALF. DecoderApp checked all
+    // three combined per-plane MD5s against the source reconstructions.
+    const TWO_IDS: &[u8] = include_bytes!("../tests/data/vtm-subpicture-alf-ids.vvc");
+
+    #[test]
+    fn alf_slice_ids_are_resolved_at_their_own_ctbs() {
+        let mut dec = StreamDecoder::new();
+        dec.set_verify_picture_hash(true);
+        let mut seen = Vec::new();
+        dec.decode_annex_b(TWO_IDS, &mut |pic| {
+            assert!(matches!(pic.hash_status, Some(PictureHashStatus::Match(_))));
+            seen.push(pic.poc);
+        })
+        .unwrap();
+        assert_eq!(seen, [0, 1, 2]);
+
+        // Missing slot 6 must not borrow slot 7 from the other slice,
+        // or the previous stream's slot from a different decoder.
+        let missing = [&TWO_IDS[..183], &TWO_IDS[241..]].concat();
+        let mut fresh = StreamDecoder::new();
+        assert!(
+            fresh
+                .decode_annex_b(&missing, &mut |_| panic!("incomplete APS binding"))
+                .is_err()
+        );
+    }
 }

@@ -31,32 +31,23 @@
 //!    `filtIdx = filt_idx[sx][sy]` per 4×4 sub-block and applies the
 //!    `transposeIdx` permutation (eqs. 1442 – 1445) to the coefficient
 //!    + clipping index arrays.
-//! 4. The §8.8.5.4 chroma filter math (eqs. 1485 – 1492) with the same
-//!    simplified boundary handling. `alf_ctb_filter_alt_idx[chromaIdx]`
-//!    selects the alternative filter per CTB.
-//! 5. CC-ALF (§8.8.5.7) is **not** implemented yet; the
-//!    [`AlfCtb::cc_cb_idc`] / `cc_cr_idc` arrays are surfaced for
-//!    callers but the apply pass treats non-zero entries as a no-op
-//!    after primary chroma ALF (matching the spec's "ccAlfPicture
-//!    initialised from alfPicture" rule when no CC-ALF is signalled).
+//! 4. The §8.8.5.4 chroma filter (eqs. 1485 – 1492) selects an
+//!    alternative per CTB via `alf_ctb_filter_alt_idx[chromaIdx]`.
+//! 5. CC-ALF (§8.8.5.7) uses the pre-ALF luma and the current
+//!    slice's Cb and Cr APS selections, independently of chroma ALF.
 //!
-//! ## Boundary handling
-//!
-//! Tile / slice / sub-picture / virtual boundary suppression
-//! (`pps_loop_filter_across_*`, `VirtualBoundariesPresentFlag`)
-//! collapses to "always available" in the single-tile / single-slice /
-//! no-virtual-boundary fixture this scaffold targets. Picture-edge
-//! sample padding is handled by clipping the luma sample location to
-//! `[0, picWidth-1] × [0, picHeight-1]` (eqs. 1446 / 1447 / 1485 /
-//! 1486), and the §8.8.5.6 ALF-line-buffer position offsets are
-//! supplied by Tables 45 / 46.
+//! Tile, slice, subpicture and explicit virtual boundaries constrain
+//! classification and filtering through the same fetch regions.
 //!
 //! Spec reference: ITU-T H.266 | ISO/IEC 23090-3 (V4, 01/2026) §8.8.5.
 
+use crate::alf_syntax::AlfSyntaxConfig;
 use crate::aps::{
     ALF_CC_NUM_COEFF, ALF_CHROMA_NUM_COEFF, ALF_LUMA_NUM_COEFF, AlfApsData, NUM_ALF_FILTERS,
 };
 use crate::reconstruct::{PictureBuffer, PicturePlane};
+use crate::slice_header::StatefulSliceHeader;
+use oxideav_core::{Error, Result};
 
 /// Per-CTB ALF on/off + filter-selection record for one CTB position.
 ///
@@ -172,10 +163,10 @@ impl AlfConfig {
 ///
 /// Per §8.8.5.2 the per-CTB luma filter is either one of the 16 fixed
 /// `AlfFixFiltCoeff` sets (`AlfCtbFiltSetIdxY < 16`) or one of the
-/// APS-signalled `AlfCoeffL` sets (`AlfCtbFiltSetIdxY >= 16`). For the
-/// round-15 scaffold the apply pass drives off pre-resolved
-/// per-coefficient tables that callers (or the future per-CTU CABAC
-/// reader) build directly from the picture's bound ALF APSes.
+/// APS-signalled `AlfCoeffL` sets (`AlfCtbFiltSetIdxY >= 16`). Use this manual
+/// binding when all active slices share an ordered list and component
+/// selections. Otherwise install the active picture slots with
+/// [crate::ctu::CtuWalker::set_slice_alf_aps].
 #[derive(Clone, Debug)]
 pub struct AlfApsBinding<'a> {
     /// APSes that are referenced by `sh_alf_aps_id_luma[]`. Indexed by
@@ -203,6 +194,118 @@ impl Default for AlfApsBinding<'_> {
             cc_cr_aps: None,
         }
     }
+}
+
+/// §7.4.3.6. The active ALF APS ID space is 0..=7, independent
+/// of the numeric slots used for LMCS and scaling lists.
+const ALF_APS_SLOTS: usize = 8;
+
+pub(crate) struct AlfApsTable<'a>([Option<&'a AlfApsData>; ALF_APS_SLOTS]);
+
+impl<'a> AlfApsTable<'a> {
+    pub(crate) fn new(sets: impl IntoIterator<Item = (u8, &'a AlfApsData)>) -> Result<Self> {
+        let mut slots = [None; ALF_APS_SLOTS];
+        for (id, data) in sets {
+            let slot = slots
+                .get_mut(usize::from(id))
+                .ok_or_else(|| Error::invalid("h266 ALF: APS ID out of range"))?;
+            if slot.replace(data).is_some() {
+                return Err(Error::invalid("h266 ALF: duplicate active APS ID"));
+            }
+        }
+        Ok(Self(slots))
+    }
+
+    fn get(&self, id: u8) -> Option<&'a AlfApsData> {
+        self.0.get(usize::from(id)).copied().flatten()
+    }
+
+    /// §7.3.11.2. Resolve all IDs before accepting a slice. CTB
+    /// selection later uses the same immutable table and ordered list.
+    pub(crate) fn syntax(
+        &self,
+        sh: &StatefulSliceHeader,
+        chroma_format_idc: u8,
+    ) -> Result<Option<AlfSyntaxConfig>> {
+        if !sh.sh_alf_enabled_flag {
+            return Ok(None);
+        }
+        if usize::from(sh.sh_num_alf_aps_ids_luma) != sh.sh_alf_aps_id_luma.len()
+            || sh.sh_alf_aps_id_luma.len() >= ALF_APS_SLOTS
+            || !sh.sh_alf_aps_id_luma.iter().all(|&id| {
+                self.get(id).is_some_and(|data| {
+                    data.alf_luma_filter_signal_flag
+                        && data.luma_coeff.len() == NUM_ALF_FILTERS
+                        && data.luma_clip_idx.len() == NUM_ALF_FILTERS
+                })
+            })
+        {
+            return Err(Error::invalid("h266 ALF: missing or invalid luma APS"));
+        }
+        let mut cfg = AlfSyntaxConfig {
+            alf_enabled: true,
+            cb_enabled: sh.sh_alf_cb_enabled_flag,
+            cr_enabled: sh.sh_alf_cr_enabled_flag,
+            cc_cb_enabled: sh.sh_alf_cc_cb_enabled_flag,
+            cc_cr_enabled: sh.sh_alf_cc_cr_enabled_flag,
+            sh_num_alf_aps_ids_luma: sh.sh_num_alf_aps_ids_luma,
+            alf_chroma_num_alt_filters_minus1: 0,
+            alf_cc_cb_filters_signalled_minus1: 0,
+            alf_cc_cr_filters_signalled_minus1: 0,
+            chroma_format_idc: u32::from(chroma_format_idc),
+            slice_type: sh.sh_slice_type,
+            sh_cabac_init_flag: sh.sh_cabac_init_flag,
+        };
+        if cfg.cb_enabled || cfg.cr_enabled {
+            let c = self
+                .get(sh.sh_alf_aps_id_chroma)
+                .filter(|c| {
+                    c.alf_chroma_filter_signal_flag
+                        && c.alf_chroma_num_alt_filters_minus1 <= 7
+                        && c.chroma_coeff.len() == c.alf_chroma_num_alt_filters_minus1 as usize + 1
+                        && c.chroma_clip_idx.len() == c.chroma_coeff.len()
+                })
+                .ok_or_else(|| Error::invalid("h266 ALF: missing or invalid chroma APS"))?;
+            cfg.alf_chroma_num_alt_filters_minus1 = c.alf_chroma_num_alt_filters_minus1 as u8;
+        }
+        if cfg.cc_cb_enabled {
+            let cb = self
+                .get(sh.sh_alf_cc_cb_aps_id)
+                .filter(|c| {
+                    c.alf_cc_cb_filter_signal_flag && (1..=4).contains(&c.cc_cb_coeff.len())
+                })
+                .ok_or_else(|| Error::invalid("h266 ALF: missing or invalid CC-Cb APS"))?;
+            cfg.alf_cc_cb_filters_signalled_minus1 = (cb.cc_cb_coeff.len() - 1) as u8;
+        }
+        if cfg.cc_cr_enabled {
+            let cr = self
+                .get(sh.sh_alf_cc_cr_aps_id)
+                .filter(|c| {
+                    c.alf_cc_cr_filter_signal_flag && (1..=4).contains(&c.cc_cr_coeff.len())
+                })
+                .ok_or_else(|| Error::invalid("h266 ALF: missing or invalid CC-Cr APS"))?;
+            cfg.alf_cc_cr_filters_signalled_minus1 = (cr.cc_cr_coeff.len() - 1) as u8;
+        }
+        Ok(Some(cfg))
+    }
+}
+
+/// Either a pre-resolved common binding or the picture's active ID
+/// slots. Each CTB looks up only the luma list position it selected.
+#[derive(Clone, Copy)]
+pub(crate) enum AlfSource<'a> {
+    Shared(&'a AlfApsBinding<'a>),
+    ById(&'a AlfApsTable<'a>),
+}
+
+struct CtbFilters<'a> {
+    luma: Option<&'a AlfApsData>,
+    chroma: Option<&'a AlfApsData>,
+    cc_cb: Option<&'a AlfApsData>,
+    cc_cr: Option<&'a AlfApsData>,
+    cfg: AlfConfig,
+    y: &'a ClipRegions,
+    c: &'a ClipRegions,
 }
 
 /// Top-level ALF driver invoked by the CTU walker after SAO. Implements
@@ -252,7 +355,16 @@ pub(crate) fn apply_alf_regions(
     tile_bounds: Option<(&[u32], &[u32])>,
     region: Option<&LfRegionMap>,
 ) {
-    apply_alf_regions_with_workers(out, alf_pic, cfg, binding, tile_bounds, region, None, 1)
+    apply_alf_regions_with_workers(
+        out,
+        alf_pic,
+        cfg,
+        AlfSource::Shared(binding),
+        tile_bounds,
+        region,
+        None,
+        1,
+    )
 }
 
 /// r487 — [`apply_alf_regions`] on up to `workers` threads.
@@ -267,7 +379,7 @@ pub(crate) fn apply_alf_regions_with_workers(
     out: &mut PictureBuffer,
     alf_pic: &AlfPicture,
     cfg: &AlfConfig,
-    binding: &AlfApsBinding<'_>,
+    binding: AlfSource<'_>,
     tile_bounds: Option<(&[u32], &[u32])>,
     region: Option<&LfRegionMap>,
     slices: Option<&crate::ctu::SliceFilterMap<'_>>,
@@ -430,7 +542,7 @@ impl<'a> PlaneRows<'a> {
 struct AlfPass<'a> {
     alf_pic: &'a AlfPicture,
     cfg: &'a AlfConfig,
-    binding: &'a AlfApsBinding<'a>,
+    binding: AlfSource<'a>,
     luma_pre: &'a [u16],
     cb_pre: &'a [u16],
     cr_pre: &'a [u16],
@@ -448,18 +560,52 @@ struct AlfPass<'a> {
 impl AlfPass<'_> {
     /// §8.8.5.5. Both passes use the current CTB's slice, including
     /// for classification and the pre-ALF luma read by CC-ALF.
-    fn clips(&self, x: u32, y: u32) -> Option<(&ClipRegions, &ClipRegions)> {
-        let across = if let Some(slices) = self.slices {
+    fn filters(&self, x: u32, y: u32, p: AlfCtb) -> Option<CtbFilters<'_>> {
+        let mut cfg = *self.cfg;
+        let (owner, across) = if let Some(slices) = self.slices {
             let sh = slices.at_ctb(x, y)?;
             if !sh.sh_alf_enabled_flag {
                 return None;
             }
-            slices.filter_across_subpics(sh)
+            cfg.cb_enabled &= sh.sh_alf_cb_enabled_flag;
+            cfg.cr_enabled &= sh.sh_alf_cr_enabled_flag;
+            cfg.cc_cb_enabled &= sh.sh_alf_cc_cb_enabled_flag;
+            cfg.cc_cr_enabled &= sh.sh_alf_cc_cr_enabled_flag;
+            (Some(sh), slices.filter_across_subpics(sh))
         } else {
-            false
+            (None, false)
         };
-        Some((self.regions_y.select(across), self.regions_c.select(across)))
+        let index = p.luma_filt_set_idx.checked_sub(16).map(usize::from);
+        let (luma, chroma, cc_cb, cc_cr) = match self.binding {
+            AlfSource::Shared(b) => (
+                index.and_then(|i| b.luma_apses.get(i).copied().flatten()),
+                b.chroma_aps,
+                b.cc_cb_aps,
+                b.cc_cr_aps,
+            ),
+            AlfSource::ById(table) => {
+                let sh = owner?;
+                (
+                    index
+                        .and_then(|i| sh.sh_alf_aps_id_luma.get(i))
+                        .and_then(|&id| table.get(id)),
+                    table.get(sh.sh_alf_aps_id_chroma),
+                    table.get(sh.sh_alf_cc_cb_aps_id),
+                    table.get(sh.sh_alf_cc_cr_aps_id),
+                )
+            }
+        };
+        Some(CtbFilters {
+            luma,
+            chroma,
+            cc_cb,
+            cc_cr,
+            cfg,
+            y: self.regions_y.select(across),
+            c: self.regions_c.select(across),
+        })
     }
+
     /// Filter the CTB rows `ctb_rows`: the §8.8.5.2 / §8.8.5.4 luma
     /// and chroma filters, then §8.8.5.7 CC-ALF on the same rows (it
     /// reads the pre-ALF luma and the chroma samples it rewrites —
@@ -471,14 +617,22 @@ impl AlfPass<'_> {
         cb: &mut PlaneRows<'_>,
         cr: &mut PlaneRows<'_>,
     ) {
-        let (alf_pic, cfg, binding) = (self.alf_pic, self.cfg, self.binding);
+        let alf_pic = self.alf_pic;
         let (ctb_size_y, sub_w, sub_h) = (self.ctb_size_y, self.sub_w, self.sub_h);
         for ry in ctb_rows.clone() {
             for rx in 0..alf_pic.pic_width_in_ctbs_y {
-                let Some((regions_y, regions_c)) = self.clips(rx, ry) else {
+                let p = alf_pic.get(rx, ry);
+                let Some(CtbFilters {
+                    y: regions_y,
+                    c: regions_c,
+                    luma: luma_aps,
+                    chroma,
+                    cfg,
+                    ..
+                }) = self.filters(rx, ry, p)
+                else {
                     continue;
                 };
-                let p = alf_pic.get(rx, ry);
                 if crate::dbg_env::var_os("H266_DBG_ALF_CTB").is_some() {
                     eprintln!(
                         "ALF ctb ({rx},{ry}): luma_on={} set={} cb_on={} cb_alt={} cr_on={} cr_alt={} cc_cb={} cc_cr={}",
@@ -493,7 +647,7 @@ impl AlfPass<'_> {
                     );
                 }
                 if p.luma_on {
-                    if let Some(filters) = resolve_luma_filter_set(p.luma_filt_set_idx, binding) {
+                    if let Some(filters) = resolve_luma_filter_set(p.luma_filt_set_idx, luma_aps) {
                         // §8.8.5.3 — derive the per-4×4-sub-block (filtIdx,
                         // transposeIdx) grid for this CTB. Reads come from
                         // the pre-ALF snapshot per §8.8.5.1.
@@ -525,7 +679,7 @@ impl AlfPass<'_> {
                 if cfg.chroma_format_idc != 0 {
                     let dbg_no_calf = crate::dbg_env::var_os("H266_DBG_NO_CHROMA_ALF").is_some();
                     if cfg.cb_enabled && p.cb_on && !dbg_no_calf {
-                        if let Some(aps) = binding.chroma_aps {
+                        if let Some(aps) = chroma {
                             if let Some((coeff, clip_idx)) =
                                 resolve_chroma_filter(aps, p.cb_alt_idx as usize)
                             {
@@ -546,7 +700,7 @@ impl AlfPass<'_> {
                         }
                     }
                     if cfg.cr_enabled && p.cr_on && !dbg_no_calf {
-                        if let Some(aps) = binding.chroma_aps {
+                        if let Some(aps) = chroma {
                             if let Some((coeff, clip_idx)) =
                                 resolve_chroma_filter(aps, p.cr_alt_idx as usize)
                             {
@@ -573,15 +727,26 @@ impl AlfPass<'_> {
         // §8.8.5.1 second pass — CC-ALF runs after primary chroma ALF and
         // reads from the *pre-luma-ALF* `recPictureL`. The accumulated
         // delta is added to the post-chroma-ALF chroma plane.
-        if cfg.chroma_format_idc != 0 && crate::dbg_env::var_os("H266_DBG_NO_CCALF").is_none() {
+        if self.cfg.chroma_format_idc != 0 && crate::dbg_env::var_os("H266_DBG_NO_CCALF").is_none()
+        {
             for ry in ctb_rows {
                 for rx in 0..alf_pic.pic_width_in_ctbs_y {
-                    let Some((regions_y, _)) = self.clips(rx, ry) else {
+                    let p = alf_pic.get(rx, ry);
+                    if p.cc_cb_idc == 0 && p.cc_cr_idc == 0 {
+                        continue;
+                    }
+                    let Some(CtbFilters {
+                        y: regions_y,
+                        cc_cb,
+                        cc_cr,
+                        cfg,
+                        ..
+                    }) = self.filters(rx, ry, p)
+                    else {
                         continue;
                     };
-                    let p = alf_pic.get(rx, ry);
                     if cfg.cc_cb_enabled && p.cc_cb_idc != 0 {
-                        if let Some(aps) = binding.cc_cb_aps {
+                        if let Some(aps) = cc_cb {
                             let filt_idx = (p.cc_cb_idc - 1) as usize;
                             if filt_idx < aps.cc_cb_coeff.len() {
                                 apply_cc_alf_ctb(
@@ -603,7 +768,7 @@ impl AlfPass<'_> {
                         }
                     }
                     if cfg.cc_cr_enabled && p.cc_cr_idc != 0 {
-                        if let Some(aps) = binding.cc_cr_aps {
+                        if let Some(aps) = cc_cr {
                             let filt_idx = (p.cc_cr_idc - 1) as usize;
                             if filt_idx < aps.cc_cr_coeff.len() {
                                 apply_cc_alf_ctb(
@@ -788,7 +953,7 @@ type LumaFilterSet = [([i32; ALF_LUMA_NUM_COEFF], [u8; ALF_LUMA_NUM_COEFF]); NUM
 ///   in the bound APS.
 ///
 /// Returns `None` when the requested APS slot is empty / unsignalled.
-fn resolve_luma_filter_set(filt_set_idx: u8, binding: &AlfApsBinding<'_>) -> Option<LumaFilterSet> {
+fn resolve_luma_filter_set(filt_set_idx: u8, aps: Option<&AlfApsData>) -> Option<LumaFilterSet> {
     if (filt_set_idx as usize) < 16 {
         // Fixed-filter set — eq. 1437 / 1438. Build all 25 class rows
         // by walking AlfClassToFiltMap[filt_set_idx][class] for class
@@ -807,8 +972,7 @@ fn resolve_luma_filter_set(filt_set_idx: u8, binding: &AlfApsBinding<'_>) -> Opt
         }
         return Some(set);
     }
-    let aps_slot = (filt_set_idx as usize) - 16;
-    let aps = binding.luma_apses.get(aps_slot).and_then(|s| *s)?;
+    let aps = aps?;
     if !aps.alf_luma_filter_signal_flag {
         return None;
     }
@@ -2648,7 +2812,7 @@ mod tests {
                 &mut reference,
                 &pic,
                 &cfg,
-                &binding,
+                AlfSource::Shared(&binding),
                 bounds,
                 None,
                 None,
@@ -2660,7 +2824,14 @@ mod tests {
             for workers in 2..=9 {
                 let mut out = src.clone();
                 apply_alf_regions_with_workers(
-                    &mut out, &pic, &cfg, &binding, bounds, None, None, workers,
+                    &mut out,
+                    &pic,
+                    &cfg,
+                    AlfSource::Shared(&binding),
+                    bounds,
+                    None,
+                    None,
+                    workers,
                 );
                 assert_eq!(
                     out.luma.samples, reference.luma.samples,

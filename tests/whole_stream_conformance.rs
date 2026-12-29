@@ -18,8 +18,6 @@
 //! recorded in `tests/WHOLE_STREAM_CORPUS.md`, together with the
 //! black-box reference-decoder validation notes.
 
-use oxideav_h266::alf::{AlfApsBinding, AlfPicture};
-use oxideav_h266::alf_syntax::AlfSyntaxConfig;
 use oxideav_h266::aps::{ApsParamsType, parse_aps};
 use oxideav_h266::ctu::{CtuLayout, CtuWalker};
 use oxideav_h266::encoder::EncoderConfig;
@@ -47,7 +45,7 @@ fn decode_whole_stream(bs: &[u8]) -> PictureBuffer {
     let pps = parse_pps(&extract_rbsp(find(NalUnitType::PpsNut).payload())).expect("PPS parses");
 
     // APS pool — ALF payloads keyed by id, plus the LMCS payload.
-    let mut alf_apses = std::collections::HashMap::new();
+    let mut alf_apses = Vec::new();
     let mut lmcs_aps = None;
     for nal in nals
         .iter()
@@ -55,12 +53,7 @@ fn decode_whole_stream(bs: &[u8]) -> PictureBuffer {
     {
         let aps = parse_aps(&extract_rbsp(nal.payload())).expect("APS parses");
         match aps.aps_params_type {
-            ApsParamsType::Alf => {
-                alf_apses.insert(
-                    aps.aps_adaptation_parameter_set_id,
-                    aps.alf_data.clone().expect("ALF APS payload"),
-                );
-            }
+            ApsParamsType::Alf => alf_apses.push(aps),
             ApsParamsType::Lmcs => {
                 lmcs_aps = Some(aps.lmcs_data.expect("LMCS APS payload"));
             }
@@ -120,33 +113,9 @@ fn decode_whole_stream(bs: &[u8]) -> PictureBuffer {
         walker.set_cu_qp_delta_subdiv(ph.ph_cu_qp_delta_subdiv_intra_slice);
     }
 
-    // §7.3.11.2 — enable the in-stream ALF CTU-prefix decode with the
-    // APS-derived binarisation widths.
-    if sh.sh_alf_enabled_flag {
-        let chroma_aps = alf_apses.get(&sh.sh_alf_aps_id_chroma);
-        let cc_cb_aps = alf_apses.get(&sh.sh_alf_cc_cb_aps_id);
-        let cc_cr_aps = alf_apses.get(&sh.sh_alf_cc_cr_aps_id);
-        walker.set_alf_decode(AlfSyntaxConfig {
-            alf_enabled: true,
-            cb_enabled: sh.sh_alf_cb_enabled_flag,
-            cr_enabled: sh.sh_alf_cr_enabled_flag,
-            cc_cb_enabled: sh.sh_alf_cc_cb_enabled_flag,
-            cc_cr_enabled: sh.sh_alf_cc_cr_enabled_flag,
-            sh_num_alf_aps_ids_luma: sh.sh_num_alf_aps_ids_luma,
-            alf_chroma_num_alt_filters_minus1: chroma_aps
-                .map(|a| a.alf_chroma_num_alt_filters_minus1 as u8)
-                .unwrap_or(0),
-            alf_cc_cb_filters_signalled_minus1: cc_cb_aps
-                .map(|a| a.cc_cb_coeff.len().saturating_sub(1) as u8)
-                .unwrap_or(0),
-            alf_cc_cr_filters_signalled_minus1: cc_cr_aps
-                .map(|a| a.cc_cr_coeff.len().saturating_sub(1) as u8)
-                .unwrap_or(0),
-            chroma_format_idc: sps.sps_chroma_format_idc as u32,
-            slice_type: sh.sh_slice_type,
-            sh_cabac_init_flag: sh.sh_cabac_init_flag,
-        });
-    }
+    walker
+        .set_slice_alf_aps(&alf_apses)
+        .expect("slice ALF bindings");
     if sh.sh_lmcs_used_flag {
         walker
             .set_lmcs(
@@ -172,34 +141,9 @@ fn decode_whole_stream(bs: &[u8]) -> PictureBuffer {
         walker.finish_slice().expect("end_of_slice_one_bit");
     }
 
-    // §8.8 in-loop filters with the SH-referenced ALF APS bindings.
-    let luma_slots: Vec<Option<&oxideav_h266::aps::AlfApsData>> = sh
-        .sh_alf_aps_id_luma
-        .iter()
-        .map(|id| alf_apses.get(id))
-        .collect();
-    let binding = AlfApsBinding {
-        luma_apses: &luma_slots,
-        chroma_aps: if sh.sh_alf_cb_enabled_flag || sh.sh_alf_cr_enabled_flag {
-            alf_apses.get(&sh.sh_alf_aps_id_chroma)
-        } else {
-            None
-        },
-        cc_cb_aps: if sh.sh_alf_cc_cb_enabled_flag {
-            alf_apses.get(&sh.sh_alf_cc_cb_aps_id)
-        } else {
-            None
-        },
-        cc_cr_aps: if sh.sh_alf_cc_cr_enabled_flag {
-            alf_apses.get(&sh.sh_alf_cc_cr_aps_id)
-        } else {
-            None
-        },
-    };
     walker
-        .apply_in_loop_filters_with_alf(&mut out, &binding)
+        .apply_in_loop_filters(&mut out)
         .expect("in-loop filters");
-    let _ = AlfPicture::empty(1, 1); // keep the import used on all paths
     out
 }
 
