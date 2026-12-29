@@ -1213,7 +1213,7 @@ impl VvcEncoder {
                     let num_tile_rows = rows.len() as u32;
                     let num_slices = num_tile_cols * num_tile_rows;
                     bw.write_ue(num_slices - 1); // pps_num_slices_in_pic_minus1
-                    if num_slices > 1 {
+                    if num_slices > 2 {
                         bw.write_bit(0); // pps_tile_idx_delta_present_flag
                     }
                     for i in 0..num_slices - 1 {

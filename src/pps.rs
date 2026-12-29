@@ -370,7 +370,7 @@ pub fn parse_pps(rbsp: &[u8]) -> Result<PicParameterSet> {
                     Some(*acc)
                 }))
                 .collect();
-            if num_slices_in_pic > 1 {
+            if pps_num_slices_in_pic_minus1 > 1 {
                 pps_tile_idx_delta_present_flag = br.u1()? == 1;
             }
             // r418 — the §7.3.2.5 slice loop interleaves with the
@@ -453,7 +453,8 @@ pub fn parse_pps(rbsp: &[u8]) -> Result<PicParameterSet> {
                     // (one slice covering the whole tile).
                     let row_h = row_height_ctbs[tile_y as usize];
                     let num_exp = if last_slice { 0 } else { br.ue()? };
-                    if num_exp > row_h {
+                    // §7.4.3.5 bounds the count by RowHeightVal − 1.
+                    if num_exp >= row_h {
                         return Err(Error::invalid(format!(
                             "h266 PPS: pps_num_exp_slices_in_tile out of range ({num_exp})"
                         )));
@@ -922,6 +923,21 @@ mod tests {
             bits.push(((v >> i) & 1) as u8);
         }
     }
+    // VTM 24.0, 128×64, two rectangular slices in two 64×64 tiles.
+    // §7.3.2.5: the inferred delta flag consumes no bit. The next
+    // one bit is the Exp-Golomb code for the first slice's width.
+    #[test]
+    fn two_rectangular_slices_infer_the_tile_delta_flag() {
+        let pps = parse_pps(&[
+            0x00, 0x00, 0x20, 0x40, 0x82, 0x07, 0xf2, 0xe4, 0x20, 0x19, 0xec, 0xa0, 0x20,
+        ])
+        .unwrap();
+        let part = pps.partition.unwrap();
+        assert_eq!(part.num_slices_in_pic, 2);
+        assert!(!part.tile_idx_delta_present_flag);
+        assert_eq!(part.slice_top_left_tile_idx, [0, 1]);
+        assert_eq!(part.slice_width_in_tiles, [1, 1]);
+    }
 
     fn pack_bits(bits: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity((bits.len() + 7) / 8);
@@ -1002,6 +1018,15 @@ mod tests {
         push_ue(&mut bits, 0); // num_exp_slices_in_tile = 0 → whole tile
         // Syntax slice 1 (tile 1, the LAST tile row → height absent,
         // inferred 0):
+        let mut invalid = bits.clone();
+        push_ue(&mut invalid, 4); // RowHeightVal, one past the maximum count
+        assert!(
+            parse_pps(&pack_bits(&invalid))
+                .unwrap_err()
+                .to_string()
+                .contains("pps_num_exp_slices_in_tile out of range")
+        );
+
         push_ue(&mut bits, 2); // num_exp_slices_in_tile = 2
         push_ue(&mut bits, 0); // exp_slice_height_minus1[0] = 0 → 1 CTU row
         push_ue(&mut bits, 1); // exp_slice_height_minus1[1] = 1 → 2 CTU rows

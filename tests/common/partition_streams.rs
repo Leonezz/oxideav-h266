@@ -264,7 +264,7 @@ pub fn pps_rbsp(width: u32, height: u32, tile_w: u32, tile_h: u32, slices: &Slic
                 _ => (num_tiles, &[]),
             };
             bw.write_ue(count - 1); // pps_num_slices_in_pic_minus1
-            if count > 1 {
+            if count > 2 {
                 bw.write_bit(!deltas.is_empty() as u8); // pps_tile_idx_delta_present_flag
             }
             let mut tile: i64 = 0;

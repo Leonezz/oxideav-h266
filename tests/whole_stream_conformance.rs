@@ -821,6 +821,17 @@ fn whole_stream_palette_wpp() {
     dump_corpus("palette_wpp_256x256", &bs, &dec);
 }
 
+/// Exactly two slices omit the PPS tile index delta flag (§7.3.2.5).
+#[test]
+fn whole_stream_slices_rect_per_tile_2x1() {
+    let src = structured_source(256, 128);
+    let mut cfg = EncoderConfig::new(256, 128);
+    cfg.tile_columns = 2;
+    cfg.slice_per_tile = true;
+    let (bs, rec) = encode_idr_with_residuals_cfg(&src, 26, cfg).unwrap();
+    assert_byte_exact(&decode_whole_stream(&bs), &rec, "slices rect per tile 2x1");
+}
+
 /// r431 — rectangular multi-slice: one slice per tile on a 2x2 grid.
 /// Four VCL NALs, per-slice §9.3.2 CABAC initialisation +
 /// `sh_slice_address`, HMVP / predictor resets at each slice start,
