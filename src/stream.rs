@@ -1056,21 +1056,6 @@ impl StreamDecoder {
         }
 
         // PH-level switches.
-        if pps.pps_cu_qp_delta_enabled_flag {
-            walker.set_cu_qp_delta_subdiv(if sh0.sh_slice_type == SliceType::I {
-                ph.ph_cu_qp_delta_subdiv_intra_slice
-            } else {
-                ph.ph_cu_qp_delta_subdiv_inter_slice
-            });
-        }
-        // §7.4.3.7 eqs. 124 / 134 — CuChromaQpOffsetSubdiv.
-        if sh0.sh_cu_chroma_qp_offset_enabled_flag {
-            walker.set_cu_chroma_qp_offset_subdiv(if sh0.sh_slice_type == SliceType::I {
-                ph.ph_cu_chroma_qp_offset_subdiv_intra_slice
-            } else {
-                ph.ph_cu_chroma_qp_offset_subdiv_inter_slice
-            });
-        }
         walker.set_loop_filter_workers(self.threads);
         walker.set_ph_mvd_l1_zero(ph.ph_mvd_l1_zero_flag);
         walker.set_ph_bdof_disabled(ph.ph_bdof_disabled_flag);
@@ -1222,6 +1207,23 @@ impl StreamDecoder {
         for (i, sh) in pic.slices.iter().enumerate() {
             if i > 0 {
                 walker.continue_slice(sh, ph.ph_qp_delta, &cabacs[i])?;
+            }
+            // §7.4.8 (123–124, 133–134). Each slice selects its own
+            // quantization-group limits from the shared picture header.
+            let intra = sh.sh_slice_type == SliceType::I;
+            if pps.pps_cu_qp_delta_enabled_flag {
+                walker.set_cu_qp_delta_subdiv(if intra {
+                    ph.ph_cu_qp_delta_subdiv_intra_slice
+                } else {
+                    ph.ph_cu_qp_delta_subdiv_inter_slice
+                });
+            }
+            if sh.sh_cu_chroma_qp_offset_enabled_flag {
+                walker.set_cu_chroma_qp_offset_subdiv(if intra {
+                    ph.ph_cu_chroma_qp_offset_subdiv_intra_slice
+                } else {
+                    ph.ph_cu_chroma_qp_offset_subdiv_inter_slice
+                });
             }
             let wp_tables = explicit_wp_for(sh)?;
             if crate::dbg_env::var_os("H266_DBG_WP").is_some() {

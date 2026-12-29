@@ -1616,8 +1616,12 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         self.arith = ArithDecoder::new(cabac_payload)?;
         self.leaf_ctxs = LeafCuCtxs::init_with_init_type(slice_qp.as_init_qp(), self.init_type);
         self.sao_ctxs = SaoCtxs::init(slice_qp.as_init_qp());
-        if self.alf_ctxs.is_some() {
-            self.alf_ctxs = Some(crate::alf_syntax::AlfCtxs::init(slice_qp.0));
+        if let Some(mut cfg) = self.alf_syntax_cfg {
+            // The APSs match, but §9.3.2.2 (1527) selects the CABAC
+            // initialization table independently for each slice.
+            cfg.slice_type = sh.sh_slice_type;
+            cfg.sh_cabac_init_flag = sh.sh_cabac_init_flag;
+            self.set_alf_decode(cfg);
         }
         self.palette_pred.reset();
         self.hmvp.reset();
@@ -19159,6 +19163,25 @@ mod tests {
         assert_eq!(count, expected);
     }
 
+    #[test]
+    fn stream_selects_quantization_groups_for_each_slice() {
+        // VTM 24.0, 128x128 4:2:0 10-bit, four pictures of moving tiles.
+        // POC 2 has two horizontal slices. The following P picture
+        // returns to one slice and references POC 2.
+        // Top P uses luma subdivision 2, bottom I uses 4.
+        check_vtm_hashes(include_bytes!("../tests/data/vtm-slice-qp-groups.vvc"), 4);
+        // Top I uses chroma subdivision 4, bottom P uses 2, with no delta QP.
+        check_vtm_hashes(
+            include_bytes!("../tests/data/vtm-slice-chroma-groups.vvc"),
+            4,
+        );
+        // Two P slices. Only the bottom slice enables chroma QP offsets.
+        check_vtm_hashes(
+            include_bytes!("../tests/data/vtm-slice-chroma-enable.vvc"),
+            4,
+        );
+    }
+
     // VTM 24.0, 128x64 4:2:0, two synthetic vertical bars repeated
     // with a +3 step in the final bar. Both the intra and IBC 64x64
     // CUs have four 32x32 TUs. The IBC residual crosses x=96.
@@ -19176,6 +19199,16 @@ mod tests {
         // P pictures. With MaxTsSize=16 no CB has a BDPCM flag.
         check_vtm_hashes(include_bytes!("../tests/data/vtm-dual-tb32-bdpcm-v.vvc"), 3);
         check_vtm_hashes(include_bytes!("../tests/data/vtm-dual-tb32-ts16.vvc"), 1);
+    }
+
+    #[test]
+    fn alf_uses_the_current_slice_cabac_table() {
+        // VTM 24.0, moving synthetic tiles, 128x128 4:2:0 10-bit.
+        // POC 1 has two horizontal slices sharing ALF APS 7 for all
+        // components. Swap the I and P slice types while keeping one
+        // luma APS and one chroma alternative. Two P pictures follow.
+        check_vtm_hashes(include_bytes!("../tests/data/vtm-slice-alf-pi.vvc"), 4);
+        check_vtm_hashes(include_bytes!("../tests/data/vtm-slice-alf-ip.vvc"), 4);
     }
 
     #[test]
