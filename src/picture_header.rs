@@ -843,11 +843,20 @@ fn read_pwt_list(
             let cb_do = br.se()?;
             let cr_dw = br.se()?;
             let cr_do = br.se()?;
-            for v in [cb_dw, cb_do, cr_dw, cr_do] {
-                if !(-128..=127).contains(&v) {
+            // H.266 §7.4.9 (144): the signalled offset delta has a
+            // wider range than the weight delta. Only the derived
+            // ChromaOffsetLx is clipped to the signed 8-bit range.
+            for (component, weight, offset) in [("Cb", cb_dw, cb_do), ("Cr", cr_dw, cr_do)] {
+                if !(-128..=127).contains(&weight) {
                     return Err(Error::invalid(format!(
-                        "h266 pred_weight_table: {label} chroma value {v} at i={i} \
+                        "h266 pred_weight_table: {label} {component} weight delta {weight} at i={i} \
                          out of spec range -128..=127",
+                    )));
+                }
+                if !(-4 * 128..=4 * 127).contains(&offset) {
+                    return Err(Error::invalid(format!(
+                        "h266 pred_weight_table: {label} {component} offset delta {offset} at i={i} \
+                         out of spec range -512..=508",
                     )));
                 }
             }
@@ -1379,6 +1388,61 @@ mod tests {
     }
 
     /// `num_l0_weights` must be in 1..=15. Reject `num_l0_weights = 0`.
+    #[test]
+    fn chroma_weights_and_offsets_have_distinct_ranges_in_both_headers() {
+        fn parse(ph: bool, values: [[i32; 4]; 2]) -> Result<PredWeightTable> {
+            let mut bits = Vec::new();
+            push_ue(&mut bits, 0);
+            push_se(&mut bits, 0);
+            for list in values {
+                if ph {
+                    push_ue(&mut bits, 1);
+                }
+                push_u(&mut bits, 0, 1); // luma_weight_lX_flag
+                push_u(&mut bits, 1, 1); // chroma_weight_lX_flag
+                for delta in list {
+                    push_se(&mut bits, delta);
+                }
+            }
+            let bytes = pack(&bits);
+            let mut br = BitReader::new(&bytes);
+            if ph {
+                parse_pred_weight_table(&mut br, true, true, true, 1)
+            } else {
+                parse_pred_weight_table_sh(&mut br, true, 1, 1)
+            }
+        }
+
+        for ph in [false, true] {
+            let limits = [[-128, 508, 127, -512], [127, -512, -128, 508]];
+            let table = parse(ph, limits).unwrap();
+            for (index, list) in [&table.l0, &table.l1].into_iter().enumerate() {
+                let entry = &list.chroma[0];
+                assert_eq!(
+                    [
+                        entry.delta_chroma_weight_cb,
+                        entry.delta_chroma_offset_cb,
+                        entry.delta_chroma_weight_cr,
+                        entry.delta_chroma_offset_cr,
+                    ],
+                    limits[index]
+                );
+                for (field, outside) in [
+                    (0, [-129, 128]),
+                    (1, [-513, 509]),
+                    (2, [-129, 128]),
+                    (3, [-513, 509]),
+                ] {
+                    for delta in outside {
+                        let mut invalid = limits;
+                        invalid[index][field] = delta;
+                        assert!(parse(ph, invalid).is_err());
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn pred_weight_table_rejects_zero_num_l0_weights() {
         let mut bits: Vec<u8> = Vec::new();
