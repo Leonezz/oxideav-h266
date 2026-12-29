@@ -48,6 +48,8 @@
 //!    cbHeight, src, dst, dst_x, dst_y) → ()` entry point that the
 //!    CTU walker will call once affine-flagged CUs come online in
 //!    later rounds.
+//! 8. [`SubblockMvGrid::chroma_mv_at`] — per-group chroma motion
+//!    for uni- and bi-prediction and reference picture resampling.
 //!
 //! ## Out of scope (deferred to later rounds)
 //!
@@ -55,9 +57,6 @@
 //!   `availableConsFlagLX` constructed candidates).
 //! * Affine AMVP candidate list (§8.5.5.8) — the explicit non-merge
 //!   `mvp_l0_flag` + `mvd_coding × numCpMv` path.
-//! * Affine sub-block chroma MC. The §8.5.5.9 `mvAvgLX` derivation
-//!   (eqs. 876 – 879) lands here at the same time the CTU walker
-//!   needs chroma sub-block MC; this round keeps luma-only.
 //! * PROF — Prediction Refinement with Optical Flow (§8.5.5.10).
 //!   `cbProfFlagLX` is parsed in §8.5.5.9 but its application requires
 //!   gradient-based refinement out of scope until a later round.
@@ -245,6 +244,35 @@ impl SubblockMvGrid {
     pub fn mv_at(&self, sb_idx_x: u32, sb_idx_y: u32) -> MotionVector {
         assert!(sb_idx_x < self.num_sb_x && sb_idx_y < self.num_sb_y);
         self.mvs[(sb_idx_y * self.num_sb_x + sb_idx_x) as usize]
+    }
+
+    /// H.266 §8.5.5.9 (876–879). Return the luma-grid MV for chroma
+    /// prediction at luma sub-block `(gx, gy)`, still in 1/16 luma units.
+    /// Subsampled chroma uses the top-left and bottom-right vectors of
+    /// the group. Signed midpoint rounds toward zero, including odd sums.
+    /// Returns `None` for an invalid grid, index or subsampling factor.
+    pub fn chroma_mv_at(&self, gx: u32, gy: u32, sub_w: u32, sub_h: u32) -> Option<MotionVector> {
+        if gx >= self.num_sb_x
+            || gy >= self.num_sb_y
+            || !matches!((sub_w, sub_h), (1, 1) | (2, 1) | (2, 2))
+            || self.num_sb_x.checked_mul(self.num_sb_y)? as usize != self.mvs.len()
+        {
+            return None;
+        }
+        if (sub_w, sub_h) == (1, 1) {
+            return Some(self.mv_at(gx, gy));
+        }
+        let ax = gx & !(sub_w - 1);
+        let ay = gy & !(sub_h - 1);
+        let a = self.mv_at(ax, ay);
+        let b = self.mv_at(
+            (ax + (sub_w - 1)).min(self.num_sb_x - 1),
+            (ay + (sub_h - 1)).min(self.num_sb_y - 1),
+        );
+        Some(MotionVector {
+            x: a.x.midpoint(b.x),
+            y: a.y.midpoint(b.y),
+        })
     }
 }
 
@@ -1521,6 +1549,83 @@ mod tests {
         assert_eq!(derive_motion_model_idc(false, false).idc(), 0);
         assert_eq!(derive_motion_model_idc(true, false).idc(), 1);
         assert_eq!(derive_motion_model_idc(true, true).idc(), 2);
+    }
+
+    /// §8.5.5.9 eqs. 876 – 879: the chroma MV of an affine
+    /// sub-block averages the group's first / last luma sub-block MVs
+    /// (2×2 groups for 4:2:0, 2×1 for 4:2:2) and is the sub-block's own
+    /// MV for 4:4:4.
+    #[test]
+    fn affine_chroma_group_mv_follows_eqs_876_879() {
+        let grid = SubblockMvGrid {
+            num_sb_x: 2,
+            num_sb_y: 2,
+            fallback: false,
+            mvs: vec![
+                MotionVector { x: 0, y: 0 },
+                MotionVector { x: 4, y: 8 },
+                MotionVector { x: -6, y: 2 },
+                MotionVector { x: 10, y: -3 },
+            ],
+        };
+        // 4:2:0 — every sub-block of the 2×2 group averages (0,0) and
+        // (10,−3): eqs. 878 / 879 round the half toward zero
+        // (`(−3 + 1 − 0) >> 1 = −1`).
+        for (gx, gy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            assert_eq!(
+                grid.chroma_mv_at(gx, gy, 2, 2).unwrap(),
+                MotionVector { x: 5, y: -1 },
+                "({gx},{gy})"
+            );
+        }
+        // 4:2:2 — horizontal pairs only.
+        assert_eq!(
+            grid.chroma_mv_at(1, 0, 2, 1).unwrap(),
+            MotionVector { x: 2, y: 4 }
+        );
+        assert_eq!(
+            grid.chroma_mv_at(0, 1, 2, 1).unwrap(),
+            MotionVector { x: 2, y: 0 }
+        );
+        // 4:4:4 — the sub-block's own MV.
+        assert_eq!(
+            grid.chroma_mv_at(1, 1, 1, 1).unwrap(),
+            MotionVector { x: 10, y: -3 }
+        );
+    }
+
+    #[test]
+    fn chroma_mv_checks_shape_and_averages_clipped_components() {
+        let mut grid = SubblockMvGrid {
+            num_sb_x: 2,
+            num_sb_y: 2,
+            fallback: false,
+            mvs: vec![
+                MotionVector {
+                    x: -131072,
+                    y: 131071,
+                },
+                MotionVector::ZERO,
+                MotionVector::ZERO,
+                MotionVector {
+                    x: 131069,
+                    y: -131068,
+                },
+            ],
+        };
+        assert_eq!(
+            grid.chroma_mv_at(1, 0, 2, 2),
+            Some(MotionVector { x: -1, y: 1 })
+        );
+        for (w, h) in [(0, 1), (1, 2), (2, 3), (u32::MAX, 0)] {
+            assert!(grid.chroma_mv_at(0, 0, w, h).is_none());
+        }
+        assert!(grid.chroma_mv_at(2, 0, 2, 2).is_none());
+        assert!(grid.chroma_mv_at(0, 2, 2, 2).is_none());
+        grid.mvs.pop();
+        assert!(grid.chroma_mv_at(0, 0, 1, 1).is_none());
+        grid.num_sb_x = u32::MAX;
+        assert!(grid.chroma_mv_at(0, 0, 2, 2).is_none());
     }
 
     /// Identity CPMV set (all CPMVs equal one translation) must

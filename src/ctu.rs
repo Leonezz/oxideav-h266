@@ -366,16 +366,6 @@ pub(crate) fn cu_chroma_qp_offset(
     list.get(idx as usize).copied().unwrap_or(0)
 }
 
-/// §8.5.5.3 eqs. 878 / 879 — average two motion-vector components by
-/// halving their sum with the spec's round-toward-zero rule
-/// `( v + 1 − ( v >= 0 ) ) >> 1`. For `v` the sum of the two component
-/// values this yields the rounded average that the chroma-MV
-/// derivation feeds into §8.5.2.13.
-#[inline]
-pub(crate) fn round_half_toward_zero_div2(v: i32) -> i32 {
-    (v + 1 - (v >= 0) as i32) >> 1
-}
-
 /// CTU grid geometry derived from SPS + PPS (§7.4.3.4 / §7.4.3.5).
 ///
 /// The entry-level quantities a walker needs before even touching the
@@ -1302,34 +1292,6 @@ struct IbcState {
     virbuf: crate::ibc::IbcVirtualBuffer,
     /// `HmvpIbcCandList` (§8.6.2.4 / §8.6.2.6).
     hmvp: crate::ibc::HmvpIbcList,
-}
-
-/// r456 — §8.5.5.3 eqs. 876 – 879: the luma MV feeding the chroma
-/// motion vector of luma sub-block `(gx, gy)`: the sub-block's own MV
-/// when both `SubWidthC` and `SubHeightC` are 1, else the eq. 878 /
-/// 879 rounded average of the group's first and last sub-block
-/// (`x >> (SubWidthC − 1) << (SubWidthC − 1)` and `+ (SubWidthC − 1)`,
-/// likewise vertically).
-fn affine_chroma_group_mv(
-    grid: &crate::affine::SubblockMvGrid,
-    gx: u32,
-    gy: u32,
-    sub_w: u32,
-    sub_h: u32,
-) -> MotionVector {
-    if sub_w == 1 && sub_h == 1 {
-        return grid.mv_at(gx, gy);
-    }
-    let ax = (gx >> (sub_w - 1)) << (sub_w - 1);
-    let ay = (gy >> (sub_h - 1)) << (sub_h - 1);
-    let bx = (ax + (sub_w - 1)).min(grid.num_sb_x - 1);
-    let by = (ay + (sub_h - 1)).min(grid.num_sb_y - 1);
-    let a = grid.mv_at(ax, ay);
-    let b = grid.mv_at(bx, by);
-    MotionVector {
-        x: round_half_toward_zero_div2(a.x + b.x),
-        y: round_half_toward_zero_div2(a.y + b.y),
-    }
 }
 
 /// r456 — §7.4.8 eq. 114: the subpicture boundary positions of the
@@ -9137,10 +9099,9 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         let mut out_cr = vec![0i32; cw * chh];
         for gy in 0..grid.num_sb_y {
             for gx in 0..grid.num_sb_x {
-                // §8.5.5.3 eqs. 876 – 879 per luma sub-block (see
-                // `affine_chroma_group_mv`); the chroma block is the
-                // sub-block's footprint at chroma resolution.
-                let avg = affine_chroma_group_mv(&grid, gx, gy, sw, sh);
+                let avg = grid
+                    .chroma_mv_at(gx, gy, sw, sh)
+                    .ok_or_else(|| Error::invalid("invalid affine chroma grid"))?;
                 let c_w = sb_w / sw;
                 let c_h = sb_h / sh;
                 let c_sb_x = cb_x / sw + (gx * sb_w) / sw;
@@ -11244,7 +11205,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         if self.sps.sps_chroma_format_idc == 0 {
             return Ok(());
         }
-        // §8.5.5.3 eqs. 876 – 879 — per luma sub-block, the chroma MV is
+        // §8.5.5.9 eqs. 876 – 879 — per luma sub-block, the chroma MV is
         // the sub-block's own MV (4:4:4) or the rounded average of the
         // SubWidthC × SubHeightC group's first and last members.
         let grid = derive_subblock_mvs(cb_w, cb_h, cpmvs, bipred)?;
@@ -11252,7 +11213,9 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         let sb_h = cb_h / grid.num_sb_y;
         for gy in 0..grid.num_sb_y {
             for gx in 0..grid.num_sb_x {
-                let avg = affine_chroma_group_mv(&grid, gx, gy, sw, sh);
+                let avg = grid
+                    .chroma_mv_at(gx, gy, sw, sh)
+                    .ok_or_else(|| Error::invalid("invalid affine chroma grid"))?;
                 let (c_w, c_h) = (sb_w / sw, sb_h / sh);
                 let c_sb_x = c_dst_x + (gx * sb_w) / sw;
                 let c_sb_y = c_dst_y + (gy * sb_h) / sh;
@@ -22057,49 +22020,6 @@ mod tests {
         walker.ibc_store_cu_planes(&cu, &out, true, false);
         let virbuf = &walker.ibc.as_ref().unwrap().virbuf;
         assert_eq!(virbuf.luma_at(16, 0, zero).unwrap(), 77);
-    }
-
-    /// r456 — §8.5.5.3 eqs. 876 – 879: the chroma MV of an affine
-    /// sub-block averages the group's first / last luma sub-block MVs
-    /// (2×2 groups for 4:2:0, 2×1 for 4:2:2) and is the sub-block's own
-    /// MV for 4:4:4.
-    #[test]
-    fn affine_chroma_group_mv_follows_eqs_876_879() {
-        let grid = crate::affine::SubblockMvGrid {
-            num_sb_x: 2,
-            num_sb_y: 2,
-            fallback: false,
-            mvs: vec![
-                MotionVector { x: 0, y: 0 },
-                MotionVector { x: 4, y: 8 },
-                MotionVector { x: -6, y: 2 },
-                MotionVector { x: 10, y: -3 },
-            ],
-        };
-        // 4:2:0 — every sub-block of the 2×2 group averages (0,0) and
-        // (10,−3): eqs. 878 / 879 round the half toward zero
-        // (`(−3 + 1 − 0) >> 1 = −1`).
-        for (gx, gy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-            assert_eq!(
-                affine_chroma_group_mv(&grid, gx, gy, 2, 2),
-                MotionVector { x: 5, y: -1 },
-                "({gx},{gy})"
-            );
-        }
-        // 4:2:2 — horizontal pairs only.
-        assert_eq!(
-            affine_chroma_group_mv(&grid, 1, 0, 2, 1),
-            MotionVector { x: 2, y: 4 }
-        );
-        assert_eq!(
-            affine_chroma_group_mv(&grid, 0, 1, 2, 1),
-            MotionVector { x: 2, y: 0 }
-        );
-        // 4:4:4 — the sub-block's own MV.
-        assert_eq!(
-            affine_chroma_group_mv(&grid, 1, 1, 1, 1),
-            MotionVector { x: 10, y: -3 }
-        );
     }
 
     /// r456 — §8.5.5.6 corner cascade under §6.4.4 `checkPredModeY`:
