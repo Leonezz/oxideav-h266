@@ -611,6 +611,9 @@ pub struct SbTmvpFuseInputs<'a> {
     pub col_pic_poc: i32,
     /// `PicOrderCnt( currPic )` — current picture POC.
     pub curr_pic_poc: i32,
+    /// Long-term POCs in the current and collocated pictures' own lists.
+    pub current_long_term: &'a [i32],
+    pub collocated_long_term: &'a [i32],
     /// `DiffPicOrderCnt( currPic, RefPicList[0][0] )` operand:
     /// `PicOrderCnt( RefPicList[0][refIdxL0SbCol=0] )`. Used for
     /// `currPocDiff` (eq. 599) on the L0 sub-block read.
@@ -677,9 +680,8 @@ impl SbColGrid {
 /// `x` selects the list this invocation is for (0 or 1).
 /// `curr_ref_poc` is `PicOrderCnt( RefPicList[X][refIdxLX=0] )` — the
 /// `currPocDiff` operand (eq. 599). The §8.5.2.15 buffer compression is
-/// applied to `mvCol` before scaling, matching the round-25 temporal
-/// merge convention of integer-pel rounding (`mv >> 4 << 4`) which is
-/// sample-exact for the integer-pel test vectors.
+/// applied to `mvCol` before scaling, using the same mantissa/exponent
+/// compression as temporal merge.
 /// Public wrapper over `derive_collocated_mv_subblock` so the CTU
 /// walker can run the §8.5.2.12 (sbFlag = 1) collocated-MV derivation
 /// for the §8.5.5.4 CU-centre block read (eqs. 729 – 731) outside this
@@ -729,11 +731,6 @@ fn derive_collocated_mv_subblock(
         // availableFlagLXCol = 0.
         return (MotionVector::ZERO, false);
     };
-
-    // r447 — §8.5.2.15 buffer compression (eqs. 611 – 615 mantissa /
-    // exponent rounding; previously integer-pel truncation).
-    let mv_col = crate::inter::compress_temporal_mv(mv_col);
-
     // §8.5.2.12 eqs. 598 / 599 — POC distances. Prefer the per-cell
     // resolved POC (r447 export); fall back to the closure.
     let cell_poc = if list_col == 1 {
@@ -754,37 +751,16 @@ fn derive_collocated_mv_subblock(
     let col_poc_diff = inputs.col_pic_poc.wrapping_sub(col_ref_poc);
     let curr_poc_diff = inputs.curr_pic_poc.wrapping_sub(curr_ref_poc);
 
-    if col_poc_diff == 0 {
-        // Degenerate scaling (division by zero in eq. 601).
-        return (MotionVector::ZERO, false);
+    match crate::inter::temporal_mv(
+        mv_col,
+        col_poc_diff,
+        curr_poc_diff,
+        inputs.collocated_long_term.contains(&col_ref_poc),
+        inputs.current_long_term.contains(&curr_ref_poc),
+    ) {
+        Some(mv) => (mv, true),
+        None => (MotionVector::ZERO, false),
     }
-
-    // Eq. 600 short-circuit when the POC distances are equal (also the
-    // long-term-reference path, which the fuse models as equal-distance).
-    let scaled = if col_poc_diff == curr_poc_diff {
-        MotionVector {
-            x: mv_col.x.clamp(-131072, 131071),
-            y: mv_col.y.clamp(-131072, 131071),
-        }
-    } else {
-        // Eqs. 601 – 605.
-        let td = col_poc_diff.clamp(-128, 127);
-        let tb = curr_poc_diff.clamp(-128, 127);
-        let abs_td = td.unsigned_abs() as i32;
-        let tx = (16384 + (abs_td >> 1)) / td;
-        let dist_scale_factor = ((tb * tx + 32) >> 6).clamp(-4096, 4095);
-        let scale = |c: i32| -> i32 {
-            let prod = dist_scale_factor * c;
-            let bias: i32 = if prod >= 0 { 1 } else { 0 };
-            ((prod + 128 - bias) >> 8).clamp(-131072, 131071)
-        };
-        MotionVector {
-            x: scale(mv_col.x),
-            y: scale(mv_col.y),
-        }
-    };
-
-    (scaled, true)
 }
 
 /// §8.5.5.3 main body — the CTU-walker fuse. Iterates the record's
@@ -1412,6 +1388,8 @@ mod tests {
             no_backward_pred: true,
             col_pic_poc: 8,
             curr_pic_poc: 12,
+            current_long_term: &[],
+            collocated_long_term: &[],
             // Equal POC distances ⇒ eq. 600 passthrough (no scaling):
             // colPocDiff = 8 − 4 = 4 (resolver returns 4 below), and
             // currPocDiff = 12 − 8 = 4.
@@ -1419,6 +1397,22 @@ mod tests {
             curr_ref_poc_l1: 8,
             poc_of_col_ref,
         }
+    }
+
+    #[test]
+    fn subblock_uses_the_resolved_cell_before_comparing_long_term_flags() {
+        let mv = MotionVector::from_int_pel(4, -2);
+        let mut col = col_inter_l0(mv);
+        col.poc_l0 = 4;
+        let mut inputs = fuse_inputs(0, 0, SliceType::P, &|_, _| Some(6));
+        let derive = |i: &SbTmvpFuseInputs<'_>| derive_collocated_mv_subblock(col, 0, 10, i);
+        assert_eq!(derive(&inputs), (MotionVector::from_int_pel(2, -1), true));
+        inputs.current_long_term = &[10];
+        assert_eq!(derive(&inputs), (MotionVector::ZERO, false));
+        inputs.collocated_long_term = &[4];
+        assert_eq!(derive(&inputs), (mv, true));
+        inputs.current_long_term = &[8];
+        assert_eq!(derive(&inputs), (MotionVector::ZERO, false));
     }
 
     #[test]

@@ -135,6 +135,12 @@ pub fn build_ref_pic_list(inputs: &RefPicListInputs<'_>) -> Result<Vec<BuiltRefP
     let mut poc_base: i32 = inputs.current_poc;
     let mut lt_k: usize = 0;
     let max_poc_lsb = inputs.max_poc_lsb as i64;
+    if expected_lt != 0
+        && (!(16..=65536).contains(&max_poc_lsb) || !inputs.max_poc_lsb.is_power_of_two())
+    {
+        return Err(Error::invalid("h266 RPL build: invalid MaxPicOrderCntLsb"));
+    }
+    let mut cycles = 0i64;
     for entry in &rpls.entries {
         match entry {
             SpsRefPicListEntry::ShortTerm {
@@ -171,15 +177,17 @@ pub fn build_ref_pic_list(inputs: &RefPicListInputs<'_>) -> Result<Vec<BuiltRefP
                     )));
                 }
                 if info.delta_poc_msb_cycle_present {
-                    // FullPocLt[i][k] = PicOrderCntVal of the current
-                    // picture − delta_poc_msb_cycle_lt[i][k] *
-                    // MaxPicOrderCntLsb − (PicOrderCntVal of the current
-                    // picture & (MaxPicOrderCntLsb − 1)) + poc_lsb_lt.
-                    // (Derivation in §7.4.11 / §8.3.2 paraphrased.)
-                    let curr_lsb = (inputs.current_poc as i64) & (max_poc_lsb - 1);
-                    let delta = info.delta_poc_msb_cycle_lt as i64 * max_poc_lsb;
-                    let full = (inputs.current_poc as i64) - delta - curr_lsb + poc_lsb as i64;
-                    out.push(BuiltRefPicEntry::long_term(full as i32, false));
+                    // §7.4.10 eq. 148. Each signalled cycle is a delta
+                    // from the preceding LT entry, including across inferred zeros.
+                    let delta = i64::from(info.delta_poc_msb_cycle_lt);
+                    if delta > (1i64 << 32) / max_poc_lsb {
+                        return Err(Error::invalid("h266 RPL build: LT cycle out of range"));
+                    }
+                    cycles += delta;
+                    let msb = i64::from(inputs.current_poc).div_euclid(max_poc_lsb) * max_poc_lsb;
+                    let full = i32::try_from(msb - cycles * max_poc_lsb + i64::from(poc_lsb))
+                        .map_err(|_| Error::invalid("h266 RPL build: LT POC out of range"))?;
+                    out.push(BuiltRefPicEntry::long_term(full, false));
                 } else {
                     // No MSB cycle → the POC LSB alone identifies the
                     // reference (match `PicOrderCntVal & (MaxPicOrderCntLsb
@@ -488,6 +496,52 @@ mod tests {
         assert_eq!(out[0].kind, RefPicKind::LongTerm);
         assert_eq!(out[0].poc, 16);
         assert!(!out[0].is_poc_lsb_only);
+    }
+
+    #[test]
+    fn long_term_cycles_accumulate_across_short_term_and_lsb_only_entries() {
+        let lt = RefPicListEntry::LongTerm { poc_lsb_lt: None };
+        let rpls = RefPicListStruct {
+            entries: vec![lt, strp(-1), lt, lt],
+            ltrp_in_header_flag: true,
+        };
+        let info = |lsb, cycle: Option<u32>| LongTermHeaderInfo {
+            poc_lsb_lt_header: lsb,
+            delta_poc_msb_cycle_present: cycle.is_some(),
+            delta_poc_msb_cycle_lt: cycle.unwrap_or_default(),
+        };
+        let lt_info = [info(15, Some(1)), info(6, None), info(5, Some(2))];
+        let inputs = RefPicListInputs {
+            current_poc: -1,
+            max_poc_lsb: 16,
+            rpls: &rpls,
+            lt_info: &lt_info,
+        };
+        let got = build_ref_pic_list(&inputs).unwrap();
+        assert_eq!(got[0].poc, -17);
+        assert_eq!(got[1].poc, -2);
+        assert!(got[2].is_poc_lsb_only);
+        assert_eq!(got[2].poc, 6);
+        assert_eq!(got[3].poc, -59);
+        for max_poc_lsb in [0, 15, 17, 131072] {
+            assert!(
+                build_ref_pic_list(&RefPicListInputs {
+                    max_poc_lsb,
+                    ..inputs
+                })
+                .is_err()
+            );
+        }
+        for cycle in [1 << 28, (1 << 28) + 1, u32::MAX] {
+            let invalid = [info(0, Some(cycle)), info(6, None), info(5, Some(0))];
+            assert!(
+                build_ref_pic_list(&RefPicListInputs {
+                    lt_info: &invalid,
+                    ..inputs
+                })
+                .is_err()
+            );
+        }
     }
 
     /// ILRP entries inherit the current picture's POC and forward the

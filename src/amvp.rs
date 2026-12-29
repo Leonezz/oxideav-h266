@@ -344,6 +344,7 @@ pub struct AmvpTemporalInputs {
     /// POC of `RefPicList[X][refIdxLX]` for the current CU — the
     /// `currPocDiff` operand (eq. 599) for the §8.5.2.12 scaling.
     pub current_ref_poc: i32,
+    pub current_ref_long_term: bool,
     /// Fallback POC of the collocated block's reference picture — the
     /// `colPocDiff` operand (eq. 598) when the collocated field
     /// carries no resolved per-cell POCs.
@@ -415,6 +416,7 @@ pub fn derive_temporal_amvp_candidate(
         ctb_log2_size_y: inputs.ctb_log2_size_y,
         current_poc: inputs.current_poc,
         current_ref_poc: inputs.current_ref_poc,
+        current_ref_long_term: inputs.current_ref_long_term,
         col_pic,
         col_ref_poc: inputs.col_ref_poc,
         x: inputs.x,
@@ -861,6 +863,7 @@ mod tests {
             ctb_log2_size_y: 5,
             current_poc: pic,
             current_ref_poc,
+            current_ref_long_term: false,
             col_ref_poc,
             ph_temporal_mvp_enabled: true,
             x: 0,

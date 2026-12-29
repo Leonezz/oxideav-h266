@@ -1168,6 +1168,8 @@ pub struct CtuWalker<'a, 'b> {
     subpic_clip: Option<(i32, i32, i32, i32)>,
     /// r431 — index of the slice currently being decoded.
     cur_slice_id: u16,
+    // Preserve slot identity for completed slices, without retaining pictures.
+    prior_slice_pocs: Vec<[Vec<i32>; 2]>,
     /// r429 — Table 51 `initType` (0 = I, 1/2 from the slice type +
     /// `sh_cabac_init_flag`), retained for the §9.3.2.2 per-tile
     /// context re-initialization.
@@ -1497,6 +1499,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
                 (layout.pic_width_in_ctbs_y * layout.pic_height_in_ctbs_y) as usize
             ],
             cur_slice_id: 0,
+            prior_slice_pocs: Vec::new(),
             init_type,
             cur_tile_idx: 0,
             subset_start_byte: 0,
@@ -1532,6 +1535,9 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
     ///   SliceQpY;
     /// * the §6.5.1 walk plan re-derives from the new
     ///   `sh_slice_address` on the next [`Self::decode_picture_into`].
+    ///
+    /// Call this before replacing either reference list. The completed
+    /// slice's POCs are retained for deblocking and temporal prediction.
     ///
     /// Loop-filter-relevant slice-header fields must match the prior
     /// slice's (the §8.8 pass runs once per picture off the LAST
@@ -1575,6 +1581,10 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         }
         self.sh = sh;
         self.subpic_clip = subpic_clip_bounds(self.sps, self.layout, sh);
+        self.prior_slice_pocs.push(
+            [&self.ref_pic_list_l0, &self.ref_pic_list_l1]
+                .map(|list| list.iter().map(|picture| picture.poc).collect()),
+        );
         self.cur_slice_id += 1;
         // §8.8.2.2 — remember this slice's sh_lmcs_used_flag for the
         // per-sample inverse-mapping gate of the §8.8.1 step-1 pass.
@@ -1998,8 +2008,8 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
     /// Install the per-slice reference-picture list 0. P-slice callers
     /// must invoke this before `decode_picture_into` so the round-21
     /// inter path has a reference to copy from. Subsequent re-use of
-    /// the walker for another slice should reset this list — but the
-    /// walker is one-shot today (`begin_slice` builds a fresh one).
+    /// the walker for another slice should replace this list after
+    /// [`Self::continue_slice`] so each slice uses its own slots.
     pub fn set_ref_pic_list_l0(&mut self, list: Vec<ReferencePicture>) {
         self.ref_pic_list_l0 = list;
     }
@@ -2013,11 +2023,57 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         self.ref_pic_list_l1 = list;
     }
 
+    /// Register a resolved long-term reference for this picture before
+    /// decoding any slice that uses it. Repeated POCs across lists or
+    /// slices are idempotent. The temporal export preserves this marking.
+    pub fn mark_long_term_reference(&mut self, poc: i32) {
+        self.motion_field.mark_long_term(poc);
+    }
+
     /// Read-only view of the round-21 motion field. Useful for tests
     /// that want to assert the per-CU MvField writes the inter path
     /// emits.
     pub fn motion_field(&self) -> &MotionField {
         &self.motion_field
+    }
+
+    // §8.5.2.12 and §8.8.3.5 both need picture identities. A slot can
+    // mean different things in two slices, including on the same row.
+    fn motion_ref_pocs(&self) -> impl Iterator<Item = (i32, i32)> + '_ {
+        let stride = self.motion_field.blocks_w as usize;
+        let side = self.layout.ctb_size_y as usize / 4;
+        let ctus = self.layout.pic_width_in_ctbs_y as usize;
+        self.motion_field
+            .field
+            .iter()
+            .enumerate()
+            .map(move |(i, f)| {
+                let prior = if self.prior_slice_pocs.is_empty() {
+                    None
+                } else {
+                    let ctu = (i / stride / side) * ctus + (i % stride) / side;
+                    self.slice_ctb_id
+                        .get(ctu)
+                        .and_then(|&id| self.prior_slice_pocs.get(usize::from(id)))
+                };
+                let poc_of = |used: bool, list: usize, index: i32| {
+                    if !used || index < 0 {
+                        return i32::MIN;
+                    }
+                    let index = index as usize;
+                    match prior {
+                        Some(pocs) => pocs[list].get(index).copied(),
+                        None => [&self.ref_pic_list_l0, &self.ref_pic_list_l1][list]
+                            .get(index)
+                            .map(|r| r.poc),
+                    }
+                    .unwrap_or(i32::MIN)
+                };
+                (
+                    poc_of(f.pred_flag_l0, 0, f.ref_idx_l0),
+                    poc_of(f.pred_flag_l1, 1, f.ref_idx_l1),
+                )
+            })
     }
 
     /// §8.5.1 NOTE (above eq. 460) — the motion field that must back the
@@ -2036,28 +2092,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         // spatially constrain to this picture's tile layout: drop any
         // live per-CTU availability region from the clone.
         mf.clear_region();
-        // r447 — resolve every cell's per-list reference POCs so the
-        // consumer's §8.5.2.12 eq. 598 `colPocDiff` reads the
-        // collocated block's OWN reference distance. Resolution uses
-        // the active slice's lists (the corpus' multi-slice wires
-        // share one RPL per picture).
-        let poc_of = |pred: bool, list: &[ReferencePicture], idx: i32| -> i32 {
-            if !pred || idx < 0 {
-                return i32::MIN;
-            }
-            list.get(idx as usize).map(|r| r.poc).unwrap_or(i32::MIN)
-        };
-        mf.ref_pocs = self
-            .motion_field
-            .field
-            .iter()
-            .map(|f| {
-                (
-                    poc_of(f.pred_flag_l0, &self.ref_pic_list_l0, f.ref_idx_l0),
-                    poc_of(f.pred_flag_l1, &self.ref_pic_list_l1, f.ref_idx_l1),
-                )
-            })
-            .collect();
+        mf.ref_pocs = self.motion_ref_pocs().collect();
         for r in &self.dmvr_refined {
             let base = mf.get_at_luma(r.x as i32, r.y as i32);
             if !base.available {
@@ -2608,12 +2643,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         self.last_cu_qp_y = Some(qp_y);
     }
 
-    /// §8.3.5 — RefIdxSymL0 / RefIdxSymL1 for symmetric MVDs. Every
-    /// [`ReferencePicture`] this walker holds is short-term (the DPB
-    /// glue carries no long-term marking), so the short-term-only
-    /// conditions collapse to the POC comparisons. Runs over the
-    /// active lists with `DiffPicOrderCnt(curr, ref) = currPoc −
-    /// refPoc`.
+    /// §8.3.5 — RefIdxSymL0 / RefIdxSymL1 use only short-term references.
     fn derive_ref_idx_sym(&self) -> (i32, i32) {
         let curr = self.current_poc;
         // Forward pass: L0 wants the nearest ref with POC < curr,
@@ -2622,6 +2652,9 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             let mut best = -1i32;
             let mut best_diff = 0i64;
             for (i, r) in list.iter().enumerate() {
+                if self.motion_field.is_long_term(r.poc) {
+                    continue;
+                }
                 let diff = i64::from(curr) - i64::from(r.poc);
                 let ok = if before { diff > 0 } else { diff < 0 };
                 if !ok {
@@ -3172,14 +3205,8 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             .first()
             .map(|r| r.poc)
             .unwrap_or(self.current_poc);
-        // Determine the POC of the collocated MV's reference picture.
-        // §8.5.2.12 sets `colPocDiff = DiffPicOrderCnt(ColPic,
-        // refPicList[ listCol ][ refIdxCol ])`. Without modelling the
-        // collocated picture's RPL we approximate `col_ref_poc` as
-        // `current_poc` — i.e. the typical case where the collocated
-        // picture's MV points back at the current picture's reference
-        // axis. The fixture deliberately uses the equal-distance fast
-        // path (eq. 600) so the approximation is exact.
+        // Exported fields resolve each cell's collocated reference POC.
+        // Keep the legacy equal-distance fallback for synthetic fields.
         let col_ref_poc = self.current_poc;
 
         let l0_inputs = TemporalMergeInputs {
@@ -3192,6 +3219,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             ctb_log2_size_y: self.layout.ctb_log2_size_y,
             current_poc: self.current_poc,
             current_ref_poc: curr_ref_poc_l0,
+            current_ref_long_term: self.motion_field.is_long_term(curr_ref_poc_l0),
             col_pic,
             col_ref_poc,
             x: 0,
@@ -3210,6 +3238,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             .unwrap_or(self.current_poc);
         let l1_inputs = TemporalMergeInputs {
             current_ref_poc: curr_ref_poc_l1,
+            current_ref_long_term: self.motion_field.is_long_term(curr_ref_poc_l1),
             x: 1,
             ..l0_inputs.clone()
         };
@@ -6895,9 +6924,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         // pointers; this dispatches into the equal-POC shortcut
         // (eqs. 557 – 560), the opposite-sign branch (eqs. 564 / 565),
         // or the §8.5.2.12 distScaleFactor scaling (eqs. 561 – 580 /
-        // 601 – 605) automatically based on the POC layout. LT refs
-        // are not modelled yet — passed through as `false` to keep the
-        // short-term branch active.
+        // 601 – 605) for short-term references.
         if info.inter.merge_data.mmvd_merge_flag {
             let off = derive_mmvd_offset(
                 info.inter.merge_data.mmvd_distance_idx,
@@ -6927,8 +6954,8 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
                 off,
                 curr_poc_diff_l0,
                 curr_poc_diff_l1,
-                /*lt_l0*/ false,
-                /*lt_l1*/ false,
+                self.motion_field.is_long_term(poc_l0),
+                self.motion_field.is_long_term(poc_l1),
             );
             if crate::dbg_env::var_os("H266_DBG_MMVD").is_some() {
                 eprintln!(
@@ -7108,8 +7135,8 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
                     chosen.pred_flag_l0,
                     chosen.pred_flag_l1,
                     bracketed_same_diff_poc,
-                    /*is_strp_l0*/ true,
-                    /*is_strp_l1*/ true,
+                    !self.motion_field.is_long_term(rp0.poc),
+                    !self.motion_field.is_long_term(rp1.poc),
                     /*motion_model_idc*/ 0,
                     /*merge_subblock_flag*/ false,
                     // r449 — §8.5.6.1: an SMVD CU never runs BDOF.
@@ -7173,8 +7200,8 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
                             chosen.pred_flag_l0,
                             chosen.pred_flag_l1,
                             bracketed_same_diff_poc,
-                            /*is_strp_l0*/ true,
-                            /*is_strp_l1*/ true,
+                            !self.motion_field.is_long_term(rp0.poc),
+                            !self.motion_field.is_long_term(rp1.poc),
                             /*motion_model_idc*/ 0,
                             /*merge_subblock_flag*/ false,
                             // r449 — §8.5.6.1: `sym_mvd_flag == 0` is a
@@ -7547,13 +7574,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
                 // §8.5.5.1 bdofUsedFlag derivation (round-31). The
                 // §8.5.6.5 refinement runs in place of the eq. 980
                 // default-weighted average when every gating bullet
-                // holds. Long-term reference classification is not
-                // modelled by the round-23 [`ReferencePicture`]
-                // record; we conservatively treat both refs as STRP
-                // (matching every existing bipred fixture). Symmetric
-                // POC distance is computed from the per-list
-                // reference POCs against `current_poc`. RPR resampling
-                // is not active in the scaffold.
+                // holds, including short-term status on both lists.
                 let curr_poc = self.current_poc;
                 let same_diff_poc =
                     curr_poc.wrapping_sub(rp0.poc) == rp1.poc.wrapping_sub(curr_poc);
@@ -7565,8 +7586,8 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
                         chosen.pred_flag_l0,
                         chosen.pred_flag_l1,
                         same_diff_poc,
-                        /*is_strp_l0*/ true,
-                        /*is_strp_l1*/ true,
+                        !self.motion_field.is_long_term(rp0.poc),
+                        !self.motion_field.is_long_term(rp1.poc),
                         /*motion_model_idc*/ 0,
                         /*merge_subblock_flag*/ false,
                         // r449 — §8.5.6.1: `sym_mvd_flag == 0` is a
@@ -9848,6 +9869,21 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         Ok(())
     }
 
+    /// §8.5.5.2 applies the same §6.4.4 inter-mode and parallel merge
+    /// region tests to the SbCol displacement and constructed corners.
+    fn subblock_neighbour(&self, xcb: i32, ycb: i32, xnb: i32, ynb: i32) -> MvField {
+        let par = self.log2_par_mrg_level;
+        if (xcb >> par) == (xnb >> par) && (ycb >> par) == (ynb >> par) {
+            return MvField::UNAVAILABLE;
+        }
+        let nb = self.motion_field.get_at_luma(xnb, ynb);
+        if nb.mode_inter {
+            nb
+        } else {
+            MvField::UNAVAILABLE
+        }
+    }
+
     /// §8.5.5.6 — read one constructed-merge corner's full per-list
     /// motion from the regular motion field at the ordered cascade
     /// positions (TL = {B2, B3, A2}, TR = {B1, B0}, BL = {A1, A0}).
@@ -9861,21 +9897,11 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         ycb: i32,
     ) -> crate::affine_merge::AffineCpRecord {
         use crate::affine_merge::AffineCpRecord;
-        let par = self.log2_par_mrg_level;
         for &(xnb, ynb) in positions {
-            let nb = self.motion_field.get_at_luma(xnb, ynb);
-            // §8.5.5.2 invokes the §6.4.4 availability process with
-            // `checkPredModeY = TRUE`, so a neighbour that is not
-            // MODE_INTER (intra, IBC, palette) is *unavailable* and the
-            // cascade moves on to the next position — it must not
-            // claim the corner with empty prediction flags (r456
-            // 8b444_A_2: an IBC B3 masked the A2 corner and starved
-            // every constructed candidate out of the sub-block list).
-            if !nb.available || !nb.mode_inter {
-                continue;
-            }
-            // §8.5.5.2 parallel-merge-level suppression (eq. 60).
-            if (xcb >> par) == (xnb >> par) && (ycb >> par) == (ynb >> par) {
+            // A non-inter position must not hide a later inter corner
+            // (8b444_A_2 has an IBC B3 followed by an inter A2).
+            let nb = self.subblock_neighbour(xcb, ycb, xnb, ynb);
+            if !nb.available {
                 continue;
             }
             return AffineCpRecord {
@@ -9957,6 +9983,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
                 ctb_log2_size_y: self.layout.ctb_log2_size_y,
                 current_poc: self.current_poc,
                 current_ref_poc,
+                current_ref_long_term: self.motion_field.is_long_term(current_ref_poc),
                 col_pic,
                 col_ref_poc: self.current_poc,
                 x,
@@ -10089,7 +10116,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             .unwrap_or(self.current_poc);
 
         // §8.5.5.4 A1 neighbour query (xCb − 1, yCb + cbHeight − 1).
-        let a1 = self.motion_field.get_at_luma(xcb - 1, ycb + cb_h - 1);
+        let a1 = self.subblock_neighbour(xcb, ycb, xcb - 1, ycb + cb_h - 1);
         let temp_mv = derive_temp_mv(SbTmvpTempMvInputs {
             available_a1: a1.available,
             pred_flag_l0_a1: a1.pred_flag_l0,
@@ -10152,10 +10179,10 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             curr_pic_poc: self.current_poc,
             curr_ref_poc_l0,
             curr_ref_poc_l1,
+            current_long_term: self.motion_field.long_term_pocs(),
+            collocated_long_term: mf.long_term_pocs(),
             poc_of_col_ref: &|list_col: i32, ref_idx: i32| {
-                // The collocated picture's RPL is not modelled; the
-                // §8.5.2.12 fuse assumes the collocated MV's reference
-                // sits on the current axis (equal-distance fast path).
+                // Used only for fields without a per-cell POC map.
                 let _ = (list_col, ref_idx);
                 Some(self.current_poc)
             },
@@ -10282,6 +10309,8 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             curr_pic_poc: self.current_poc,
             curr_ref_poc_l0,
             curr_ref_poc_l1,
+            current_long_term: self.motion_field.long_term_pocs(),
+            collocated_long_term: mf.long_term_pocs(),
             poc_of_col_ref: &|_list_col: i32, _ref_idx: i32| Some(self.current_poc),
         };
 
@@ -11030,6 +11059,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             ctb_log2_size_y: self.layout.ctb_log2_size_y,
             current_poc: self.current_poc,
             current_ref_poc,
+            current_ref_long_term: self.motion_field.is_long_term(current_ref_poc),
             // r447 — eq. 598 colPocDiff reads the collocated cell's
             // own resolved reference POC (the export fills it);
             // this fallback only feeds fields without resolved POCs.
@@ -12983,15 +13013,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         // r431 — stamp the per-CTB slice index (multi-slice loop
         // filter gating + the SAO / ALF prefix availability).
         for ctu in &ctus {
-            let idx = (ctu.y_ctb * self.layout.pic_width_in_ctbs_y + ctu.x_ctb) as usize;
-            if let Some(cell) = self.slice_ctb_id.get_mut(idx) {
-                if *cell != u16::MAX && *cell != self.cur_slice_id {
-                    return Err(Error::invalid(
-                        "h266 slice_data: CTB covered by more than one slice",
-                    ));
-                }
-                *cell = self.cur_slice_id;
-            }
+            self.claim_ctu(ctu)?;
         }
         for (i, ctu) in ctus.iter().enumerate() {
             // r429 — per-CTU region + §7.3.11.1 row-start resets
@@ -13180,6 +13202,21 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         }
     }
 
+    fn claim_ctu(&mut self, ctu: &CtuPos) -> Result<()> {
+        let idx = (ctu.y_ctb * self.layout.pic_width_in_ctbs_y + ctu.x_ctb) as usize;
+        let cell = self
+            .slice_ctb_id
+            .get_mut(idx)
+            .ok_or_else(|| Error::invalid("h266 reconstruction: CTU outside picture"))?;
+        if *cell != u16::MAX && *cell != self.cur_slice_id {
+            return Err(Error::invalid(
+                "h266 slice_data: CTB covered by more than one slice",
+            ));
+        }
+        *cell = self.cur_slice_id;
+        Ok(())
+    }
+
     /// Start reconstruction of one CTU at its zero-based ordinal within
     /// the current slice (§6.5.1), in decoding order. Call this once before
     /// reconstructing its leaves when a separate reader owns the syntax.
@@ -13197,6 +13234,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             return Err(Error::invalid("h266 reconstruction: CTU outside picture"));
         }
         let ctu = self.ctu_pos_from_rs(rs);
+        self.claim_ctu(&ctu)?;
         self.begin_ctu(&ctu);
         Ok(ctu)
     }
@@ -13738,25 +13776,18 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         // decoded; the §6.4.4 availability region no longer applies),
         // with the per-list reference POCs resolved through the active
         // reference lists per NOTE 1 (identity, not index). The
-        // unrefined MVs are what the field stores (§8.5.1 NOTE). On a
-        // multi-slice picture the lists are the last slice's — the
-        // corpus' multi-slice wires share one RPL per picture.
+        // unrefined MVs are what the field stores (§8.5.1 NOTE).
         let mv_grid = {
-            let poc_of = |pred: bool, list: &[ReferencePicture], idx: i32| -> i32 {
-                if !pred || idx < 0 {
-                    return i32::MIN;
-                }
-                list.get(idx as usize).map(|r| r.poc).unwrap_or(i32::MIN)
-            };
             let cells: Vec<crate::deblock::DeblockMvCell> = self
                 .motion_field
                 .field
                 .iter()
-                .map(|f| crate::deblock::DeblockMvCell {
+                .zip(self.motion_ref_pocs())
+                .map(|(f, (poc_l0, poc_l1))| crate::deblock::DeblockMvCell {
                     pred_l0: f.pred_flag_l0,
                     pred_l1: f.pred_flag_l1,
-                    poc_l0: poc_of(f.pred_flag_l0, &self.ref_pic_list_l0, f.ref_idx_l0),
-                    poc_l1: poc_of(f.pred_flag_l1, &self.ref_pic_list_l1, f.ref_idx_l1),
+                    poc_l0,
+                    poc_l1,
                     mv_l0: (f.mv_l0.x, f.mv_l0.y),
                     mv_l1: (f.mv_l1.x, f.mv_l1.y),
                 })
@@ -15248,6 +15279,43 @@ mod tests {
             differ,
             "DMVR+BDOF reconstruction must differ from the unrefined baseline"
         );
+    }
+
+    #[test]
+    fn temporal_export_resolves_slots_in_their_own_slice() {
+        let sps = dummy_sps(1, 128, 64);
+        let pps = dummy_pps(128, 64, true);
+        let mut sh = intra_slice_header();
+        sh.sh_slice_type = SliceType::B;
+        let layout = CtuLayout::from_sps_pps(&sps, &pps);
+        let data = [0u8; 32];
+        let mut w = CtuWalker::begin_slice(&layout, &sps, &pps, &sh, 0, &data).unwrap();
+        let picture = |poc| ReferencePicture {
+            poc,
+            frame: std::sync::Arc::new(PictureBuffer::yuv420_filled(128, 64, 0)),
+            motion_field: None,
+        };
+        w.set_ref_pic_list_l0(vec![picture(0)]);
+        w.set_ref_pic_list_l1(vec![picture(1)]);
+        w.mark_long_term_reference(0);
+        w.begin_reconstruction_ctu(0).unwrap();
+        w.continue_slice(&sh, 0, &data).unwrap();
+        w.set_ref_pic_list_l0(vec![picture(1)]);
+        w.set_ref_pic_list_l1(vec![picture(0)]);
+        w.begin_reconstruction_ctu(1).unwrap();
+        assert!(w.begin_reconstruction_ctu(0).is_err());
+        assert_eq!(w.slice_ctb_id, [0, 1]);
+        for cell in &mut w.motion_field.field {
+            cell.pred_flag_l0 = true;
+            cell.pred_flag_l1 = true;
+            cell.ref_idx_l0 = 0;
+            cell.ref_idx_l1 = 0;
+        }
+        let field = w.motion_field_for_temporal();
+        assert_eq!(field.ref_pocs_at_luma(60, 60), Some((0, 1)));
+        assert_eq!(field.ref_pocs_at_luma(64, 0), Some((1, 0)));
+        assert!(field.is_long_term(0));
+        assert!(!field.is_long_term(1));
     }
 
     /// §8.5.1 NOTE — the single-sub-block DMVR path records `MvDmvrLX`:
@@ -20863,5 +20931,14 @@ mod tests {
         // With only the IBC neighbour in reach the corner is unavailable.
         let corner = w.read_constructed_merge_corner(&tl[..2], xcb, ycb);
         assert!(!corner.available);
+
+        // A1 for a 16×32 CU at (16,0) is in the same 32×32 region.
+        // Crossing either the y boundary or the x boundary unblocks it.
+        w.motion_field.write_block(0, 0, 16, 64, inter);
+        w.log2_par_mrg_level = 5;
+        assert!(!w.subblock_neighbour(16, 0, 15, 31).available);
+        assert_eq!(w.subblock_neighbour(16, 0, 15, 32), inter);
+        w.log2_par_mrg_level = 4;
+        assert_eq!(w.subblock_neighbour(16, 0, 15, 31), inter);
     }
 }

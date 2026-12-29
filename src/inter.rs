@@ -198,6 +198,9 @@ pub struct MotionField {
     /// means unresolved — consumers fall back to their legacy
     /// equal-distance behaviour (encoder-side scaffolds).
     pub ref_pocs: Vec<(i32, i32)>,
+    // Reference status belongs to the referencing picture. Keep it with the
+    // collocated field even if the same DPB picture is reclassified later.
+    long_term_pocs: Vec<i32>,
     /// r429 — §6.4.4 availability region: `(x0, y0, x1, y1, col_cap)`
     /// in luma samples (`x0..x1` / `y0..y1` half-open, plus an
     /// exclusive column cap for the WPP `xNbCtb >= xCurrCtb + 1` arm).
@@ -219,7 +222,23 @@ impl MotionField {
             blocks_h: bh,
             field: vec![MvField::UNAVAILABLE; (bw * bh) as usize],
             ref_pocs: Vec::new(),
+            long_term_pocs: Vec::new(),
             region: None,
+        }
+    }
+
+    /// Full POCs resolved as long-term references when this field was decoded.
+    pub fn long_term_pocs(&self) -> &[i32] {
+        &self.long_term_pocs
+    }
+
+    pub fn is_long_term(&self, poc: i32) -> bool {
+        self.long_term_pocs.contains(&poc)
+    }
+
+    pub(crate) fn mark_long_term(&mut self, poc: i32) {
+        if !self.is_long_term(poc) {
+            self.long_term_pocs.push(poc);
         }
     }
 
@@ -1264,14 +1283,8 @@ pub struct MergeData {
 //
 // The §8.5.2.7 routine then derives mMvdL0 / mMvdL1. The simple
 // uni-pred case reduces to "apply MmvdOffset to the active list" (eqs.
-// 581/582). Bi-pred has three sub-paths:
-//
-//   * Equal POC distance (eqs. 557 – 560): mMvdL1 = mMvdL0 = MmvdOffset.
-//   * Long-term refs OR opposite-sign POC distances of equal magnitude
-//     (eqs. 564 / 565): mMvdL1 = -MmvdOffset (sign flip on both axes).
-//   * General asymmetric short-term refs (eqs. 561 – 580): apply the
-//     §8.5.2.12 distScaleFactor chain (eqs. 601 – 605) to scale the L1
-//     offset by `currPocDiffL1 / currPocDiffL0`.
+// 581/582). Bi-prediction applies the raw offset to the more
+// distant reference and derives the other offset as described below.
 
 /// Table 17 — `MmvdDistance[ x0 ][ y0 ]` for `ph_mmvd_fullpel_only_flag
 /// == 0`. Indexed by `mmvd_distance_idx` in `0..8`. The table is
@@ -1377,18 +1390,11 @@ pub fn apply_mmvd_to_base(
 ///   `curr_poc_diff_l1 = currPoc − RefPicListL1[refIdxL1].poc`
 ///
 /// `lt_l0` / `lt_l1` indicate whether the corresponding reference is
-/// long-term (LT). Per spec, the L1 derivation switches between three
-/// branches:
-///
-/// 1. Equal POC distance OR both-LT shortcut (eqs. 557 – 560): the L1
-///    offset equals MmvdOffset unchanged.
-/// 2. Opposite-sign POC distances (regardless of magnitude — when both
-///    refs are short-term and `sign(d0) != sign(d1)`): the L1 offset is
-///    `-MmvdOffset` per eq. 564 / 565 ("Td and Tb of opposite sign →
-///    mMvdL1 = −MmvdOffset").
-/// 3. Asymmetric same-sign short-term refs: scale MmvdOffset by the
-///    §8.5.2.12 distScaleFactor (eqs. 601 – 605) so
-///    `mMvdL1 = (distScaleFactor * MmvdOffset + 128) >> 8` per
+/// long-term. Equal signed distances use the same offset on both lists.
+/// Otherwise the farther list (L0 on a tie) uses the raw offset. The
+/// nearer list uses the distance scale for two short-term references.
+/// With either reference long-term it uses the same magnitude, reversing
+/// the sign for opposite directions (§8.5.2.7).
 ///    component, with sign-aware rounding and the spec's clamps.
 ///
 /// Uni-pred bases collapse to eqs. 581 / 582 — the offset is folded
@@ -1435,7 +1441,7 @@ pub fn apply_mmvd_to_base_with_poc(
                 y: -offset.y,
             }
         };
-        if curr_poc_diff_l0.abs() >= curr_poc_diff_l1.abs() {
+        if curr_poc_diff_l0.unsigned_abs() >= curr_poc_diff_l1.unsigned_abs() {
             let l1 = if !lt_l0 && !lt_l1 {
                 mmvd_scale_offset(offset, curr_poc_diff_l0, curr_poc_diff_l1)
             } else {
@@ -1707,7 +1713,6 @@ pub struct InterCuInfo {
 //
 // Round-25 subset assumptions:
 //   * No subpictures → boundary checks reduce to picture-edge clip.
-//   * No long-term references in the simple fixture.
 //   * `sbFlag = 0` (regular merge candidate, not subblock TMVP).
 //   * `NoBackwardPredFlag` heuristic is conservative: in round-25 we
 //     pick L0 of the collocated MvField when both lists are present —
@@ -1752,6 +1757,8 @@ pub struct TemporalMergeInputs<'a> {
     pub ctb_log2_size_y: u32,
     pub current_poc: i32,
     pub current_ref_poc: i32,
+    /// LongTermRefPic for the current list and reference index.
+    pub current_ref_long_term: bool,
     pub col_pic: &'a ReferencePicture,
     /// r447 — fallback `colPocDiff` reference POC used ONLY when the
     /// collocated [`MotionField`] carries no resolved per-cell POCs
@@ -1901,13 +1908,6 @@ fn fetch_collocated_mv(
         return None;
     };
     let mv_col = if use_l1 { raw.mv_l1 } else { raw.mv_l0 };
-
-    // r447 — §8.5.2.15 temporal motion buffer compression
-    // (mantissa/exponent rounding per eqs. 611 – 615; small MVs pass
-    // through unchanged — the pre-r447 integer-pel truncation wrecked
-    // every fractional collocated MV).
-    let mv_col = compress_temporal_mv(mv_col);
-
     // §8.5.2.12 eqs. 598/599 — POC distance computation. The
     // collocated block's own reference POC comes from the exported
     // per-cell resolution when present (eq. 598); the caller-supplied
@@ -1925,14 +1925,46 @@ fn fetch_collocated_mv(
     };
     let col_poc_diff = inputs.col_pic.poc.wrapping_sub(col_ref_poc);
     let curr_poc_diff = inputs.current_poc.wrapping_sub(inputs.current_ref_poc);
-    if col_poc_diff == 0 {
-        // Degenerate scaling — spec does not generate a valid Col here.
+    let scaled = temporal_mv(
+        mv_col,
+        col_poc_diff,
+        curr_poc_diff,
+        mf.is_long_term(col_ref_poc),
+        inputs.current_ref_long_term,
+    )?;
+
+    // Build a uni-pred L0 record. §8.5.2.2 step 2 fixes
+    // refIdxL{X}Col = 0 for the merge-mode Col candidate.
+    Some(MvField {
+        mv_l0: scaled,
+        ref_idx_l0: 0,
+        pred_flag_l0: true,
+        mv_l1: MotionVector::ZERO,
+        ref_idx_l1: -1,
+        pred_flag_l1: false,
+        cu_skip_flag: false,
+        mode_inter: true,
+        available: true,
+        bcw_idx: 0,
+        hpel_if_idx: 0,
+    })
+}
+
+/// §8.5.2.12 (both values of sbFlag). A mixed ST/LT pair is unavailable
+/// even at equal distance. A pair of LT references bypasses scaling but
+/// still uses the compressed motion vector from §8.5.2.15.
+pub(crate) fn temporal_mv(
+    mv_col: MotionVector,
+    col_poc_diff: i32,
+    curr_poc_diff: i32,
+    col_long_term: bool,
+    curr_long_term: bool,
+) -> Option<MotionVector> {
+    if col_long_term != curr_long_term || (!col_long_term && col_poc_diff == 0) {
         return None;
     }
-
-    // Eq. 600 short-circuit when distances are equal (or LT references —
-    // not modelled in round-25, but an equal-distance path covers it).
-    let scaled = if col_poc_diff == curr_poc_diff {
+    let mv_col = compress_temporal_mv(mv_col);
+    let scaled = if curr_long_term || col_poc_diff == curr_poc_diff {
         MotionVector {
             x: mv_col.x.clamp(-131072, 131071),
             y: mv_col.y.clamp(-131072, 131071),
@@ -1962,22 +1994,7 @@ fn fetch_collocated_mv(
             y: scale(mv_col.y),
         }
     };
-
-    // Build a uni-pred L0 record. §8.5.2.2 step 2 fixes
-    // refIdxL{X}Col = 0 for the merge-mode Col candidate.
-    Some(MvField {
-        mv_l0: scaled,
-        ref_idx_l0: 0,
-        pred_flag_l0: true,
-        mv_l1: MotionVector::ZERO,
-        ref_idx_l1: -1,
-        pred_flag_l1: false,
-        cu_skip_flag: false,
-        mode_inter: true,
-        available: true,
-        bcw_idx: 0,
-        hpel_if_idx: 0,
-    })
+    Some(scaled)
 }
 
 /// Block-copy MC: copy `(w, h)` luma samples from `ref_pic.luma` at
@@ -5155,6 +5172,7 @@ mod tests {
             ctb_log2_size_y: 5,
             current_poc: 1,
             current_ref_poc: 0,
+            current_ref_long_term: false,
             col_pic: &col_pic,
             col_ref_poc: 0,
             x: 0,
@@ -5162,6 +5180,44 @@ mod tests {
             collocated_from_l0: true,
         };
         assert!(derive_temporal_merge_candidate(&inputs).is_none());
+    }
+
+    #[test]
+    fn temporal_merge_uses_each_pictures_reference_marking() {
+        let mv = MotionVector::from_int_pel(4, -2);
+        let mut col = col_pic_with_uniform_mv(16, 16, 8, mv, 0);
+        let derive = |col_pic: &ReferencePicture, current_ref_long_term, current_ref_poc| {
+            derive_temporal_merge_candidate(&TemporalMergeInputs {
+                xcb: 0,
+                ycb: 0,
+                cb_w: 16,
+                cb_h: 16,
+                pic_w: 16,
+                pic_h: 16,
+                ctb_log2_size_y: 5,
+                current_poc: 12,
+                current_ref_poc,
+                current_ref_long_term,
+                col_pic,
+                col_ref_poc: 4,
+                x: 0,
+                no_backward_pred: true,
+                collocated_from_l0: true,
+            })
+            .map(|m| m.mv_l0)
+        };
+        assert_eq!(
+            derive(&col, false, 10),
+            Some(MotionVector::from_int_pel(2, -1))
+        );
+        assert_eq!(derive(&col, true, 8), None);
+        let field = std::sync::Arc::make_mut(col.motion_field.as_mut().unwrap());
+        field.ref_pocs = vec![(4, i32::MIN); 16];
+        field.mark_long_term(4);
+        field.mark_long_term(4);
+        assert_eq!(field.long_term_pocs(), &[4]);
+        assert_eq!(derive(&col, false, 8), None);
+        assert_eq!(derive(&col, true, 10), Some(mv));
     }
 
     /// Equal-distance fast path (eq. 600): when `colPocDiff ==
@@ -5182,6 +5238,7 @@ mod tests {
             ctb_log2_size_y: 5,
             current_poc: 2,
             current_ref_poc: 0, // currPocDiff = 2
+            current_ref_long_term: false,
             col_pic: &col_pic,
             col_ref_poc: -1,
             x: 0,
@@ -5217,6 +5274,7 @@ mod tests {
             ctb_log2_size_y: 5,
             current_poc: 2,
             current_ref_poc: 0,
+            current_ref_long_term: false,
             col_pic: &col_pic,
             col_ref_poc: -1,
             x: 0,
@@ -5249,6 +5307,7 @@ mod tests {
             ctb_log2_size_y: 5,
             current_poc: 2,
             current_ref_poc: 0,
+            current_ref_long_term: false,
             col_pic: &col_pic,
             col_ref_poc: -1,
             x: 0,
@@ -5278,6 +5337,7 @@ mod tests {
             ctb_log2_size_y: 5,
             current_poc: 2,
             current_ref_poc: 0,
+            current_ref_long_term: false,
             col_pic: &col_pic,
             col_ref_poc: -3,
             x: 0,
@@ -5315,6 +5375,7 @@ mod tests {
             ctb_log2_size_y: 5,
             current_poc: 5,
             current_ref_poc: 9,
+            current_ref_long_term: false,
             col_pic: &col_pic,
             col_ref_poc: 9,
             x: 0,
@@ -5354,6 +5415,7 @@ mod tests {
             ctb_log2_size_y: 5,
             current_poc: 2,
             current_ref_poc: 0,
+            current_ref_long_term: false,
             col_pic: &col_pic,
             col_ref_poc: -1,
             x: 0,

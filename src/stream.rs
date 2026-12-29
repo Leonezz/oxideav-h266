@@ -744,22 +744,15 @@ impl StreamDecoder {
         &self,
         built: &[BuiltRefPicEntry],
         active: usize,
-        max_poc_lsb: i32,
         geometry: [i64; 6],
     ) -> Result<Vec<ReferencePicture>> {
         let mut out = Vec::new();
         for entry in built.iter().take(active) {
             let found = match entry.kind {
-                RefPicKind::ShortTerm => self.dpb.iter().find(|d| d.poc == entry.poc),
-                RefPicKind::LongTerm => {
-                    if entry.is_poc_lsb_only {
-                        self.dpb
-                            .iter()
-                            .find(|d| d.poc & (max_poc_lsb - 1) == entry.poc & (max_poc_lsb - 1))
-                    } else {
-                        self.dpb.iter().find(|d| d.poc == entry.poc)
-                    }
-                }
+                RefPicKind::ShortTerm | RefPicKind::LongTerm => self
+                    .dpb
+                    .iter()
+                    .find(|d| !entry.is_poc_lsb_only && d.poc == entry.poc),
                 RefPicKind::InterLayer => {
                     return Err(Error::unsupported(
                         "h266 stream: inter-layer reference pictures (multilayer) not supported",
@@ -916,8 +909,8 @@ impl StreamDecoder {
         // picture below (after RASL discard), before the next call.
 
         // --- per-slice RPL resolution + DPB retention ---------------
-        // Every slice re-derives its lists; slice 0's union drives the
-        // §8.3.3-style retention sweep after the picture decodes.
+        // Resolve each slice's slots against the same DPB. Markings
+        // for a given picture must agree across both lists and all slices.
         let header_rpls_of = |sh: &StatefulSliceHeader| -> Option<[HeaderRefPicList; 2]> {
             sh.sh_ref_pic_lists
                 .clone()
@@ -1197,9 +1190,6 @@ impl StreamDecoder {
             sps.bit_depth_y(),
         );
 
-        // Union of all RPL entries as (poc, lsb_only) match specs —
-        // the §8.3.3 retention sweep must match the same way the
-        // resolver does (an LTRP named by LSB only still retains).
         // ALF APS bindings from the last slice (continue_slice enforces
         // cross-slice agreement); built before the slice loop so the
         // `H266_DUMP_PARTIAL` triage dump can run the §8.8 filters too.
@@ -1227,7 +1217,8 @@ impl StreamDecoder {
                 None
             },
         };
-        let mut union_refs: Vec<(i32, bool)> = Vec::new();
+        // §8.3.2 / §8.3.3. Inactive entries also affect retention.
+        let mut retained = std::collections::BTreeMap::new();
         for (i, sh) in pic.slices.iter().enumerate() {
             if i > 0 {
                 walker.continue_slice(sh, ph.ph_qp_delta, &cabacs[i])?;
@@ -1241,13 +1232,34 @@ impl StreamDecoder {
             }
             walker.set_explicit_wp(wp_tables);
             // Per-slice reference lists + collocated selection.
-            let built = build_lists(sh)?;
-            for l in &built {
-                for e in l {
-                    let key = (e.poc, e.is_poc_lsb_only);
-                    if !union_refs.contains(&key) {
-                        union_refs.push(key);
+            let mut built = build_lists(sh)?;
+            for entry in built.iter_mut().flatten() {
+                if entry.kind == RefPicKind::InterLayer {
+                    continue;
+                }
+                if entry.is_poc_lsb_only {
+                    let mut matches = self
+                        .dpb
+                        .iter()
+                        .filter(|d| d.poc & (max_poc_lsb - 1) == entry.poc & (max_poc_lsb - 1));
+                    let Some(found) = matches.next() else {
+                        // An unavailable inactive slot retains no DPB picture.
+                        // Active slots are checked by resolve_list below.
+                        continue;
+                    };
+                    if matches.next().is_some() {
+                        return Err(Error::invalid("h266 stream: ambiguous long-term POC LSB"));
                     }
+                    entry.poc = found.poc;
+                    entry.is_poc_lsb_only = false;
+                }
+                if retained
+                    .insert(entry.poc, entry.kind)
+                    .is_some_and(|kind| kind != entry.kind)
+                {
+                    return Err(Error::invalid(
+                        "h266 stream: conflicting short- and long-term markings",
+                    ));
                 }
             }
             if crate::dbg_env::var_os("H266_DBG_SHQP").is_some() {
@@ -1263,18 +1275,10 @@ impl StreamDecoder {
             }
             if sh.sh_slice_type != SliceType::I {
                 let geometry = ref_geometry(&pps);
-                let l0 = self.resolve_list(
-                    &built[0],
-                    sh.num_ref_idx_active[0] as usize,
-                    max_poc_lsb,
-                    geometry,
-                )?;
-                let l1 = self.resolve_list(
-                    &built[1],
-                    sh.num_ref_idx_active[1] as usize,
-                    max_poc_lsb,
-                    geometry,
-                )?;
+                let l0 =
+                    self.resolve_list(&built[0], sh.num_ref_idx_active[0] as usize, geometry)?;
+                let l1 =
+                    self.resolve_list(&built[1], sh.num_ref_idx_active[1] as usize, geometry)?;
                 if crate::dbg_env::var_os("H266_DBG_RPL").is_some() {
                     eprintln!(
                         "RPL poc={poc} slice={i} type={:?} nact=[{},{}] L0={:?} L1={:?} col_l0={} col_idx={}",
@@ -1286,6 +1290,13 @@ impl StreamDecoder {
                         sh.sh_collocated_from_l0_flag,
                         sh.sh_collocated_ref_idx,
                     );
+                }
+                for (entries, pictures) in built.iter().zip([&l0, &l1]) {
+                    for (entry, picture) in entries.iter().zip(pictures) {
+                        if entry.kind == RefPicKind::LongTerm {
+                            walker.mark_long_term_reference(picture.poc);
+                        }
+                    }
                 }
                 walker.set_ref_pic_list_l0(l0);
                 walker.set_ref_pic_list_l1(l1);
@@ -1388,16 +1399,8 @@ impl StreamDecoder {
         // §8.3.3-style retention: keep only pictures the just-decoded
         // picture's RPL union still names (the spec marks everything
         // else "unused for reference" when the lists are built).
-        if !union_refs.is_empty() {
-            self.dpb.retain(|d| {
-                union_refs.iter().any(|&(p, lsb_only)| {
-                    if lsb_only {
-                        d.poc & (max_poc_lsb - 1) == p & (max_poc_lsb - 1)
-                    } else {
-                        d.poc == p
-                    }
-                })
-            });
+        if !retained.is_empty() {
+            self.dpb.retain(|d| retained.contains_key(&d.poc));
         }
 
         // Store the current picture for future reference.
