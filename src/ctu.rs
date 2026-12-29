@@ -9392,6 +9392,23 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         ([top_left, top_right, bottom_left], full)
     }
 
+    fn check_affine_geometry(&self, xcb: i32, ycb: i32, cb_w: u32, cb_h: u32) -> Result<()> {
+        let valid = |start: i32, size: u32, limit: u32| {
+            start >= 0
+                && (8..=self.layout.ctb_size_y).contains(&size)
+                && size.is_power_of_two()
+                && start
+                    .checked_add_unsigned(size)
+                    .is_some_and(|end| end as u32 <= limit)
+        };
+        if !valid(xcb, cb_w, self.layout.pic_width_luma)
+            || !valid(ycb, cb_h, self.layout.pic_height_luma)
+        {
+            return Err(Error::invalid("h266 affine: invalid CU geometry"));
+        }
+        Ok(())
+    }
+
     /// §8.5.5.2 steps 3–5. Query the inherited A and B merge candidates
     /// in list order, using the same already reconstructed neighbours as
     /// sub-block merge. Both candidates are unavailable with affine off.
@@ -9406,19 +9423,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         cb_w: u32,
         cb_h: u32,
     ) -> Result<[crate::affine_merge::InheritedAffineCandidate; 2]> {
-        let valid = |start: i32, size: u32, limit: u32| {
-            start >= 0
-                && (8..=self.layout.ctb_size_y).contains(&size)
-                && size.is_power_of_two()
-                && start
-                    .checked_add_unsigned(size)
-                    .is_some_and(|end| end as u32 <= limit)
-        };
-        if !valid(xcb, cb_w, self.layout.pic_width_luma)
-            || !valid(ycb, cb_h, self.layout.pic_height_luma)
-        {
-            return Err(Error::invalid("h266 subblock merge: invalid CU geometry"));
-        }
+        self.check_affine_geometry(xcb, ycb, cb_w, cb_h)?;
         if !self.sps.tool_flags.affine_enabled_flag {
             return Ok(Default::default());
         }
@@ -9587,6 +9592,159 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             .write_block(cb_x, cb_y, cb_w, cb_h, Some(rec));
     }
 
+    /// §8.5.5.7. Select the explicit affine predictor before MVD addition,
+    /// using the current reconstructed neighbours and reference lists.
+    /// Coordinates and dimensions are in luma samples. A reconstruction
+    /// view may use this even when affine syntax is disabled in the SPS.
+    #[allow(clippy::too_many_arguments)]
+    pub fn affine_amvp_predictor(
+        &self,
+        xcb: i32,
+        ycb: i32,
+        cb_w: u32,
+        cb_h: u32,
+        motion_model: crate::affine::MotionModel,
+        amvr: crate::amvr::AmvrShift,
+        list: crate::affine_amvp::RefList,
+        ref_idx: u32,
+        mvp_flag: u32,
+    ) -> Result<crate::affine_amvp::AffineMvpCandidate> {
+        self.affine_amvp_predictor_and_ref(
+            xcb,
+            ycb,
+            cb_w,
+            cb_h,
+            motion_model,
+            amvr,
+            list,
+            ref_idx,
+            mvp_flag,
+        )
+        .map(|(predictor, _)| predictor)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn affine_amvp_predictor_and_ref(
+        &self,
+        xcb: i32,
+        ycb: i32,
+        cb_w: u32,
+        cb_h: u32,
+        motion_model: crate::affine::MotionModel,
+        amvr: crate::amvr::AmvrShift,
+        list: crate::affine_amvp::RefList,
+        ref_idx: u32,
+        mvp_flag: u32,
+    ) -> Result<(crate::affine_amvp::AffineMvpCandidate, &ReferencePicture)> {
+        use crate::affine_amvp::{
+            AffineMvpListInputs, AffineMvpRefContext, MAX_AFFINE_MVP_CAND, RefList,
+            build_affine_mvp_cand_list, select_affine_mvp,
+        };
+
+        self.check_affine_geometry(xcb, ycb, cb_w, cb_h)?;
+        if mvp_flag as usize >= MAX_AFFINE_MVP_CAND || !matches!(amvr.value(), 0 | 2 | 4) {
+            return Err(Error::invalid(
+                "h266 affine amvp: invalid MVP flag or AMVR shift",
+            ));
+        }
+        let num_cp_mv = motion_model.num_cp_mv() as u32;
+        if num_cp_mv < 2 {
+            return Err(Error::invalid(
+                "h266 affine amvp: motion_model is translational (numCpMv < 2)",
+            ));
+        }
+
+        let cbw = cb_w as i32;
+        let cbh = cb_h as i32;
+        let rpl_x = match list {
+            RefList::L0 => &self.ref_pic_list_l0,
+            RefList::L1 => &self.ref_pic_list_l1,
+        };
+        if (ref_idx as usize) >= rpl_x.len() {
+            return Err(Error::invalid(format!(
+                "h266 affine amvp: refIdx {ref_idx} out of range \
+                 (list has {} entries)",
+                rpl_x.len()
+            )));
+        }
+        let ref_pic = &rpl_x[ref_idx as usize];
+        let current_ref_poc = ref_pic.poc;
+
+        // §8.5.5.7 step-8 temporal MV (replicated across CPs inside
+        // `build_affine_mvp_cand_list`). Reuses the regular-AMVP
+        // collocated walk.
+        let temporal_col = self.derive_amvp_col_candidate(
+            xcb,
+            ycb,
+            cbw,
+            cbh,
+            if matches!(list, RefList::L1) { 1 } else { 0 },
+            current_ref_poc,
+            amvr,
+        );
+
+        // §8.5.5.7 steps 4 / 5 — inherited affine CPMVP candidates,
+        // recovered from the per-CB affine CPMV store. The store
+        // carries every previously-decoded affine CB's CPMV record;
+        // the A-scan {A0, A1} and B-scan {B0, B1, B2} sample the
+        // §8.5.5.7 eq. 819 – 823 neighbour positions and feed the
+        // §8.5.5.5 inherited derivation. §8.5.5.8 constructed CPMVP
+        // (step 6) + the step-7 single-corner fallback now read the
+        // per-corner regular motion field; when nothing hits, the
+        // list falls through to the step-8 temporal MV + step-9
+        // zero-MV pad.
+        let ctx = AffineMvpRefContext {
+            list,
+            current_ref_poc,
+            poc_of_l0_ref: &|idx: i32| -> Option<i32> {
+                if idx < 0 {
+                    None
+                } else {
+                    self.ref_pic_list_l0.get(idx as usize).map(|r| r.poc)
+                }
+            },
+            poc_of_l1_ref: &|idx: i32| -> Option<i32> {
+                if idx < 0 {
+                    None
+                } else {
+                    self.ref_pic_list_l1.get(idx as usize).map(|r| r.poc)
+                }
+            },
+        };
+
+        // §8.5.5.7 eqs. 819 – 823 use the merge positions but not its
+        // region exclusion. Explicit prediction tests §6.4.4 availability.
+        let n = crate::affine_merge::affine_neighbour_positions(xcb, ycb, cb_w, cb_h);
+        let inherited = |side: &[(i32, i32)]| {
+            self.derive_inherited_affine_side(side, xcb, ycb, cb_w, cb_h, &ctx, amvr, num_cp_mv)
+        };
+        let inherited_a = inherited(&[n.a0, n.a1]);
+        let inherited_b = inherited(&[n.b0, n.b1, n.b2]);
+
+        // §8.5.5.8 constructed CPMVP — read the per-corner regular
+        // motion field at the cascade positions and assemble the full
+        // candidate (`availableConsFlagLX`) plus the per-corner picks
+        // for the §8.5.5.7 step-7 single-corner fallback.
+        let (constructed_corners, constructed_full) =
+            self.derive_constructed_affine_corners(xcb, ycb, cbw, cbh, &ctx, amvr, num_cp_mv);
+
+        let list_lx = build_affine_mvp_cand_list(AffineMvpListInputs {
+            num_cp_mv,
+            inherited_a,
+            inherited_b,
+            constructed_full,
+            constructed_corners,
+            temporal_col,
+            _phantom: core::marker::PhantomData,
+        });
+        if crate::dbg_env::var_os("H266_DBG_AFFAMVP").is_some() {
+            eprintln!(
+                "AFFLIST ({xcb},{ycb}) ncp={num_cp_mv} inhA={inherited_a:?} inhB={inherited_b:?} consFull={constructed_full:?} corners={constructed_corners:?} tcol={temporal_col:?} flag={mvp_flag}",
+            );
+        }
+        Ok((select_affine_mvp(&list_lx, mvp_flag), ref_pic))
+    }
+
     /// Scope: 4:2:0 chroma, no residual add (the caller layers residual
     /// via the regular tail), BCW / BDOF on the affine path deferred.
     #[allow(clippy::too_many_arguments)]
@@ -9601,24 +9759,13 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         bcw_idx: u8,
         out: &mut PictureBuffer,
     ) -> Result<crate::inter::AffineCbRecord> {
-        use crate::affine_amvp::{
-            AffineMvpListInputs, AffineMvpRefContext, RefList, build_affine_mvp_cand_list,
-            cumulate_affine_mvd_cp, derive_final_affine_cpmvs, select_affine_mvp,
-        };
+        use crate::affine_amvp::{RefList, cumulate_affine_mvd_cp, derive_final_affine_cpmvs};
         use crate::leaf_cu::InterPredDir;
 
         let motion_model = decision.affine.motion_model;
         let num_cp_mv = motion_model.num_cp_mv() as u32;
-        if num_cp_mv < 2 {
-            return Err(Error::invalid(
-                "h266 affine amvp: motion_model is translational (numCpMv < 2)",
-            ));
-        }
-
         let xcb = cb_x as i32;
         let ycb = cb_y as i32;
-        let cbw = cb_w as i32;
-        let cbh = cb_h as i32;
 
         let pred = decision.mvp.inter_pred_idc;
         let use_l0 = !matches!(pred, InterPredDir::PredL1);
@@ -9632,121 +9779,23 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
                                mvp_flag: u32,
                                mvd_cp_stored: &[MotionVector; 3]|
          -> Result<(crate::affine::AffineCpmvs, ReferencePicture)> {
-            let rpl_x = match list {
-                RefList::L0 => &slf.ref_pic_list_l0,
-                RefList::L1 => &slf.ref_pic_list_l1,
-            };
-            if (ref_idx as usize) >= rpl_x.len() {
-                return Err(Error::invalid(format!(
-                    "h266 affine amvp: refIdx {ref_idx} out of range \
-                         (list has {} entries)",
-                    rpl_x.len()
-                )));
-            }
-            let ref_pic = rpl_x[ref_idx as usize].clone();
-            let current_ref_poc = ref_pic.poc;
-
-            // §8.5.5.7 step-8 temporal MV (replicated across CPs inside
-            // `build_affine_mvp_cand_list`). Reuses the regular-AMVP
-            // collocated walk.
-            let temporal_col = slf.derive_amvp_col_candidate(
+            let (mvp, ref_pic) = slf.affine_amvp_predictor_and_ref(
                 xcb,
                 ycb,
-                cbw,
-                cbh,
-                if matches!(list, RefList::L1) { 1 } else { 0 },
-                current_ref_poc,
+                cb_w,
+                cb_h,
+                motion_model,
                 amvr,
-            );
-
-            // §8.5.5.7 steps 4 / 5 — inherited affine CPMVP candidates,
-            // recovered from the per-CB affine CPMV store. The store
-            // carries every previously-decoded affine CB's CPMV record;
-            // the A-scan {A0, A1} and B-scan {B0, B1, B2} sample the
-            // §8.5.5.7 eq. 819 – 823 neighbour positions and feed the
-            // §8.5.5.5 inherited derivation. §8.5.5.8 constructed CPMVP
-            // (step 6) + the step-7 single-corner fallback now read the
-            // per-corner regular motion field; when nothing hits, the
-            // list falls through to the step-8 temporal MV + step-9
-            // zero-MV pad.
-            let ctx = AffineMvpRefContext {
                 list,
-                current_ref_poc,
-                poc_of_l0_ref: &|idx: i32| -> Option<i32> {
-                    if idx < 0 {
-                        None
-                    } else {
-                        slf.ref_pic_list_l0.get(idx as usize).map(|r| r.poc)
-                    }
-                },
-                poc_of_l1_ref: &|idx: i32| -> Option<i32> {
-                    if idx < 0 {
-                        None
-                    } else {
-                        slf.ref_pic_list_l1.get(idx as usize).map(|r| r.poc)
-                    }
-                },
-            };
-
-            // §8.5.5.7 eqs. 819 – 823 neighbour positions.
-            let a_positions = [
-                (xcb - 1, ycb + cbh),     // A0 (eq. 819)
-                (xcb - 1, ycb + cbh - 1), // A1 (eq. 820)
-            ];
-            let b_positions = [
-                (xcb + cbw, ycb - 1),     // B0 (eq. 821)
-                (xcb + cbw - 1, ycb - 1), // B1 (eq. 822)
-                (xcb - 1, ycb - 1),       // B2 (eq. 823)
-            ];
-            let inherited_a = slf.derive_inherited_affine_side(
-                &a_positions,
-                xcb,
-                ycb,
-                cb_w,
-                cb_h,
-                &ctx,
-                amvr,
-                num_cp_mv,
-            );
-            let inherited_b = slf.derive_inherited_affine_side(
-                &b_positions,
-                xcb,
-                ycb,
-                cb_w,
-                cb_h,
-                &ctx,
-                amvr,
-                num_cp_mv,
-            );
-
-            // §8.5.5.8 constructed CPMVP — read the per-corner regular
-            // motion field at the cascade positions and assemble the full
-            // candidate (`availableConsFlagLX`) plus the per-corner picks
-            // for the §8.5.5.7 step-7 single-corner fallback.
-            let (constructed_corners, constructed_full) =
-                slf.derive_constructed_affine_corners(xcb, ycb, cbw, cbh, &ctx, amvr, num_cp_mv);
-
-            let list_lx = build_affine_mvp_cand_list(AffineMvpListInputs {
-                num_cp_mv,
-                inherited_a,
-                inherited_b,
-                constructed_full,
-                constructed_corners,
-                temporal_col,
-                _phantom: core::marker::PhantomData,
-            });
-            if crate::dbg_env::var_os("H266_DBG_AFFAMVP").is_some() {
-                eprintln!(
-                    "AFFLIST ({xcb},{ycb}) ncp={num_cp_mv} inhA={inherited_a:?} inhB={inherited_b:?} consFull={constructed_full:?} corners={constructed_corners:?} tcol={temporal_col:?} flag={mvp_flag}",
-                );
-            }
-            let mvp = select_affine_mvp(&list_lx, mvp_flag);
+                ref_idx,
+                mvp_flag,
+            )?;
 
             // §8.5.5.5 eqs. 660 – 663 cumulative MVD, then eqs. 664 –
             // 667 final fold.
             let cumulative = cumulate_affine_mvd_cp(mvd_cp_stored, num_cp_mv);
             let cpmvs = derive_final_affine_cpmvs(&mvp, &cumulative);
-            Ok((cpmvs, ref_pic))
+            Ok((cpmvs, ref_pic.clone()))
         };
 
         // Capture per-list final CPMVs so the affine CB record can be
@@ -17620,6 +17669,82 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn affine_amvp_query_matches_reconstruction_inside_one_merge_region() {
+        use crate::affine::MotionModel::{Affine4Param, Translational};
+        use crate::affine_amvp::RefList::{L0, L1};
+        use crate::affine_syntax_enc::make_non_merge_inter_affine_decision;
+        use crate::amvr::AmvrShift;
+        use crate::non_merge_inter_pre_residual_enc::NonMergeInterPreResidualAffineDecision;
+        use crate::non_merge_mvp_syntax_enc::make_non_merge_mvp_syntax_decision;
+
+        // Reproduce the predictor order seen in a VTM-24 SbCol grid.
+        // (8,32) has a nonzero A1 in its own 16×16 merge region and a
+        // zero B0 above the region. §8.5.5.7 must keep both in that order.
+        let mut sps = dummy_sps(1, 64, 64);
+        sps.tool_flags.log2_parallel_merge_level_minus2 = 2;
+        let pps = dummy_pps(64, 64, true);
+        let layout = CtuLayout::from_sps_pps(&sps, &pps);
+        let mut sh = intra_slice_header();
+        sh.sh_slice_type = SliceType::P;
+        let mut walker = CtuWalker::begin_slice(&layout, &sps, &pps, &sh, 0, &[0; 32]).unwrap();
+        let mut out = PictureBuffer::yuv420_filled(64, 64, 0);
+        walker.set_ref_pic_list_l0(vec![ReferencePicture {
+            poc: -1,
+            frame: std::sync::Arc::new(out.clone()),
+            motion_field: None,
+        }]);
+        let shift = AmvrShift::for_affine(true, 0);
+        let zero = MotionVector::ZERO;
+        let right = MotionVector::from_int_pel(1, 0);
+        let decision = |mvd| {
+            NonMergeInterPreResidualAffineDecision::new(
+                make_non_merge_inter_affine_decision(true, false),
+                make_non_merge_mvp_syntax_decision(
+                    crate::leaf_cu::InterPredDir::PredL0,
+                    false,
+                    0,
+                    0,
+                    0,
+                    0,
+                ),
+                [mvd, zero, zero],
+                [zero; 3],
+            )
+        };
+        for (y, size, mv) in [(0, 32, zero), (32, 8, right)] {
+            walker
+                .reconstruct_leaf_cu_inter_affine_amvp(
+                    0,
+                    y,
+                    size,
+                    size,
+                    &decision(mv),
+                    shift,
+                    0,
+                    &mut out,
+                )
+                .unwrap();
+        }
+        let query = |x, model, shift, list, idx, flag| {
+            walker.affine_amvp_predictor(x, 32, 8, 8, model, shift, list, idx, flag)
+        };
+        assert!(query(i32::MAX, Affine4Param, shift, L0, 0, 0).is_err());
+        assert!(query(8, Translational, shift, L0, 0, 0).is_err());
+        assert!(query(8, Affine4Param, AmvrShift(32), L0, 0, 0).is_err());
+        assert!(query(8, Affine4Param, shift, L1, 0, 0).is_err());
+        assert!(query(8, Affine4Param, shift, L0, 1, 0).is_err());
+        assert!(query(8, Affine4Param, shift, L0, 0, 2).is_err());
+        let first = query(8, Affine4Param, shift, L0, 0, 0).unwrap();
+        let second = query(8, Affine4Param, shift, L0, 0, 1).unwrap();
+        assert_eq!(first.cp_mvs, [right, right, zero]);
+        assert_eq!(second.cp_mvs, [zero; 3]);
+        let rec = walker
+            .reconstruct_leaf_cu_inter_affine_amvp(8, 32, 8, 8, &decision(zero), shift, 0, &mut out)
+            .unwrap();
+        assert_eq!(rec.cpmvs_l0.cpmvs, first.cp_mvs);
     }
 
     #[test]
