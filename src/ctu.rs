@@ -2153,6 +2153,12 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         (w as u32, h as u32)
     }
 
+    // A separate syntax reader can switch walkers between the CTU prologue
+    // and any leaf. Bind the sampling state at the actual prediction entry.
+    fn reference_sampling(&self) -> crate::inter::RefSamplingGuard {
+        crate::inter::RefSamplingGuard::enter(self.subpic_clip_eff(), self.sub_wh())
+    }
+
     /// r456 — the chroma plane dimensions `(pic_width_luma / SubWidthC,
     /// pic_height_luma / SubHeightC)`.
     #[inline]
@@ -2964,6 +2970,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         l1: Option<(&crate::affine::AffineCpmvs, &ReferencePicture, i32)>,
         out: &mut PictureBuffer,
     ) -> Result<()> {
+        let _sampling = self.reference_sampling();
         let (sw, sh) = self.sub_wh();
         use crate::affine::{AffineLumaFilterSet, predict_luma_block_affine_prof_hp};
         let tables = self
@@ -6723,6 +6730,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         residual: &LeafCuResidual,
         out: &mut PictureBuffer,
     ) -> Result<()> {
+        let _sampling = self.reference_sampling();
         if dbg_cu_enabled() {
             let nm = &info.inter.non_merge;
             let md = &info.inter.merge_data;
@@ -8751,6 +8759,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         ref_pic: &ReferencePicture,
         out: &mut PictureBuffer,
     ) -> Result<()> {
+        let _sampling = self.reference_sampling();
         let (sw, sh) = self.sub_wh();
         // Uni-pred: affine MC for the single list writes straight into
         // the output picture at the CU's picture-absolute offset.
@@ -8815,6 +8824,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         bcw_idx: u8,
         out: &mut PictureBuffer,
     ) -> Result<()> {
+        let _sampling = self.reference_sampling();
         let (sw, sh) = self.sub_wh();
         use crate::affine::{AffineLumaFilterSet, predict_luma_block_affine_prof_hp};
         use crate::inter::blend_bi_hp_into;
@@ -13006,11 +13016,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
                 self.cur_slice_id, self.sh.curr_subpic_idx, self.subpic_clip
             );
         }
-        crate::inter::set_ref_subpic_clip(self.subpic_clip_eff());
-        {
-            let (sw, sh) = self.sub_wh();
-            crate::inter::set_chroma_subsampling(sw, sh);
-        }
+        let _sampling = self.reference_sampling();
         // r429 — resolve the §6.5.1 walk plan: `CtbAddrInCurrSlice[]`
         // in decoding order (tile-scan for partitioned PPSes), or the
         // historical whole-picture raster scan.
@@ -14308,6 +14314,165 @@ mod tests {
         };
         let w = CtuWalker::begin_slice(&layout, &sps_one, &pps, &sh, 0, &data).unwrap();
         assert_eq!(w.subpic_clip, None);
+    }
+
+    #[test]
+    fn external_ctu_prediction_follows_each_slice_and_walker() {
+        use crate::sps::{SubpicEntry, SubpicInfo};
+        let mut pps = dummy_pps(64, 64, false);
+        pps.partition = Some(PicPartition {
+            col_width_ctbs: vec![1, 1],
+            row_height_ctbs: vec![2],
+            ..Default::default()
+        });
+        let left = StatefulSliceHeader {
+            sh_slice_type: SliceType::P,
+            ..Default::default()
+        };
+        let right = StatefulSliceHeader {
+            curr_subpic_idx: 1,
+            pic_level_slice_idx: 1,
+            ..left.clone()
+        };
+        for idc in 0..=3 {
+            let mut sps = dummy_sps(0, 64, 64);
+            sps.sps_chroma_format_idc = idc;
+            sps.sps_entropy_coding_sync_enabled_flag = true;
+            sps.sps_subpic_info_present_flag = true;
+            sps.subpic_info = Some(SubpicInfo {
+                num_subpics_minus1: 1,
+                subpics: (0..2)
+                    .map(|x| SubpicEntry {
+                        ctu_top_left_x: x,
+                        height_minus1: 1,
+                        treated_as_pic_flag: x == 0,
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            });
+            let layout = CtuLayout::from_sps_pps(&sps, &pps);
+            let start = |sh| CtuWalker::begin_slice(&layout, &sps, &pps, sh, 0, &[0; 8]).unwrap();
+            let mut a = start(&left);
+            let mut b = start(&right);
+            let picture = || PictureBuffer::with_chroma_format_bd(64, 64, idc.into(), 16, 8);
+            let mut frame = picture();
+            for plane in [&mut frame.luma, &mut frame.cb] {
+                for row in plane.samples.chunks_mut(plane.stride) {
+                    row[..plane.width / 2].fill(16);
+                    row[plane.width / 2..].fill(144);
+                }
+            }
+            for (y, row) in frame.cr.samples.chunks_mut(frame.cr.stride).enumerate() {
+                row.fill(2 * y as u16);
+            }
+            let reference = ReferencePicture {
+                poc: -1,
+                frame: frame.into(),
+                motion_field: None,
+            };
+            let predict = |walker: &mut CtuWalker<'_, '_>, pos: CtuPos| {
+                walker.set_ref_pic_list_l0(vec![reference.clone()]);
+                let mut out = picture();
+                let cu = CtuCu {
+                    ctu_addr_rs: pos.ctu_addr_rs,
+                    cu: Cu {
+                        x: pos.x0,
+                        y: pos.y0,
+                        w: 32,
+                        h: 32,
+                        cqt_depth: 0,
+                        mtt_depth: 0,
+                    },
+                };
+                let mut info = LeafCuInfo {
+                    x0: pos.x0,
+                    y0: pos.y0,
+                    cb_width: 32,
+                    cb_height: 32,
+                    pred_mode: CuPredMode::Inter,
+                    ..Default::default()
+                };
+                // Half a luma sample towards the seam and one row down.
+                let clipped = pos.x0 == 0;
+                info.inter.non_merge.mvd_l0 = MotionVector {
+                    x: if clipped { 2 } else { -2 },
+                    y: 4,
+                };
+                info.inter.non_merge.mvp_l0_flag = pos.y_ctb;
+                walker
+                    .reconstruct_leaf_cu(&cu, &info, &LeafCuResidual::default(), &mut out)
+                    .unwrap();
+                let x = if clipped { 31 } else { 32 };
+                assert_eq!(
+                    out.luma.get(x, pos.y0 as usize),
+                    Some(if clipped { 16 } else { 80 })
+                );
+                if idc != 0 {
+                    let (sw, sh) = crate::reconstruct::chroma_subsampling(idc.into());
+                    let y = pos.y0 as usize / sh + 4;
+                    let cb = if clipped {
+                        16
+                    } else if sw == 1 {
+                        80
+                    } else {
+                        116
+                    };
+                    assert_eq!(out.cb.get(x / sw, y), Some(cb));
+                    assert_eq!(out.cr.get(x / sw, y), Some((2 * y + 2 / sh) as u16));
+                }
+            };
+            for row in 0..2 {
+                let left_pos = a.begin_reconstruction_ctu(row).unwrap();
+                let right_pos = b.begin_reconstruction_ctu(row).unwrap();
+                predict(&mut a, left_pos);
+                predict(&mut b, right_pos);
+            }
+            a.continue_slice(&right, 0, &[0; 8]).unwrap();
+            let pos = a.begin_reconstruction_ctu(0).unwrap();
+            predict(&mut a, pos);
+        }
+    }
+
+    #[test]
+    fn direct_affine_prediction_preserves_the_callers_sampling_state() {
+        use crate::inter::{RefClip, RefSamplingGuard, set_ref_wraparound};
+        let _caller = RefSamplingGuard::enter(Some((8, 0, 31, 63)), (1, 1));
+        set_ref_wraparound(48);
+        let caller = RefClip::current();
+        let sps = dummy_sps(0, 64, 64);
+        let pps = dummy_pps(64, 64, true);
+        let sh = StatefulSliceHeader {
+            sh_slice_type: SliceType::P,
+            ..Default::default()
+        };
+        let layout = CtuLayout::from_sps_pps(&sps, &pps);
+        let walker = CtuWalker::begin_slice(&layout, &sps, &pps, &sh, 0, &[0; 8]).unwrap();
+        let mut src = PictureBuffer::yuv420_filled(64, 64, 0);
+        for plane in [&mut src.luma, &mut src.cb] {
+            for (i, v) in plane.samples.iter_mut().enumerate() {
+                *v = (i % plane.stride) as u16;
+            }
+        }
+        let reference = ReferencePicture {
+            poc: -1,
+            frame: src.into(),
+            motion_field: None,
+        };
+        let mv = MotionVector::from_int_pel(-2, 0);
+        let cp = crate::affine::AffineCpmvs::new_4param(mv, mv);
+        let mut out = PictureBuffer::yuv420_filled(64, 64, 0);
+        for x in [0, 64] {
+            let result =
+                walker.reconstruct_affine_inter_uni(x, 0, 16, 16, &cp, &reference, &mut out);
+            assert_eq!(result.is_ok(), x == 0);
+            // The walker's 4:2:0 grid with the caller's 48-pixel wrap.
+            assert_eq!((out.luma.samples[0], out.cb.samples[0]), (46, 23));
+            // The enclosing 4:4:4 caller sees its own crop and MV units again.
+            assert_eq!(RefClip::current(), caller);
+            predict_chroma_block(&mut out.cb, 12, 0, 4, 4, &reference.frame.cb, mv).unwrap();
+            assert_eq!(out.cb.samples[12], 10);
+        }
     }
 
     /// r429 — a 2x2-tile PPS resolves into a tile-scan-order walk plan

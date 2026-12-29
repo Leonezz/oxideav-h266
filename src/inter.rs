@@ -2248,6 +2248,37 @@ fn chroma_sub() -> (i32, i32) {
     CHROMA_SUB.with(|c| c.get())
 }
 
+/// A walker's §8.5.6.3 reference fetches inherit the caller's wraparound
+/// policy, but use the current slice's subpicture and the SPS's chroma grid.
+/// Restore both thread-local cells on every exit, including nested walks.
+#[must_use]
+pub(crate) struct RefSamplingGuard {
+    clip: RefClip,
+    sub: (i32, i32),
+    // A saved thread-local context must be restored on the same thread.
+    _local: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl RefSamplingGuard {
+    pub(crate) fn enter(subpic: Option<(i32, i32, i32, i32)>, (sw, sh): (u32, u32)) -> Self {
+        let saved = Self {
+            clip: RefClip::current(),
+            sub: chroma_sub(),
+            _local: std::marker::PhantomData,
+        };
+        set_ref_subpic_clip(subpic);
+        set_chroma_subsampling(sw, sh);
+        saved
+    }
+}
+
+impl Drop for RefSamplingGuard {
+    fn drop(&mut self) {
+        REF_CLIP.set(self.clip);
+        CHROMA_SUB.set(self.sub);
+    }
+}
+
 /// §8.5.6.3.1 — the chroma motion vector in 1/32 chroma-sample units
 /// from the luma MV (1/16 luma units): `mvCLX[0] = mvLX[0] * 2 /
 /// SubWidthC`, `mvCLX[1] = mvLX[1] * 2 / SubHeightC` (the identity
