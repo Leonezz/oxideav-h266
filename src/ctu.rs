@@ -1231,6 +1231,8 @@ pub struct CtuWalker<'a, 'b> {
     subpic_clip: Option<(i32, i32, i32, i32)>,
     /// r431 — index of the slice currently being decoded.
     cur_slice_id: u16,
+    /// Per-slice syntax evidence, independent of reconstruction callbacks.
+    used_cclm: bool,
     // Preserve slot identity for completed slices, without retaining pictures.
     prior_slice_pocs: Vec<[Vec<i32>; 2]>,
     /// r429 — Table 51 `initType` (0 = I, 1/2 from the slice type +
@@ -1563,6 +1565,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
                 (layout.pic_width_in_ctbs_y * layout.pic_height_in_ctbs_y) as usize
             ],
             cur_slice_id: 0,
+            used_cclm: false,
             prior_slice_pocs: Vec::new(),
             init_type,
             cur_tile_idx: 0,
@@ -1661,6 +1664,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
                 .map(|list| list.iter().map(|picture| picture.poc).collect()),
         );
         self.cur_slice_id += 1;
+        self.used_cclm = false;
         self.slice_headers.push(sh);
         if let WalkerAlf::Shared(active) = &mut self.alf
             && sh.sh_alf_enabled_flag
@@ -2619,10 +2623,17 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         }
     }
 
-    /// §7.4.12.10 — a CU that read `cu_chroma_qp_offset_flag` sets
-    /// `IsCuChromaQpOffsetCoded = 1` and fixes `CuQpOffset*` for the
-    /// rest of the chroma QG.
-    fn fold_chroma_qg(&mut self, info: &LeafCuInfo) {
+    /// Whether any CU decoded by the CTU walk in this slice selected a
+    /// cross-component linear model (§8.4.4). Includes local and separate
+    /// chroma trees, even when no luma block callback runs for that CU.
+    /// A successful [Self::continue_slice] starts a fresh observation.
+    pub fn used_cclm(&self) -> bool {
+        self.used_cclm
+    }
+
+    fn record_chroma_syntax(&mut self, info: &LeafCuInfo) {
+        self.used_cclm |= info.uses_cclm();
+        // §7.4.12.10: the first flag fixes CuQpOffset* for this chroma QG.
         if info.cu_chroma_qp_offset_read {
             self.qg_chroma_coded = true;
             self.qg_chroma_off = (info.cu_chroma_qp_offset_flag, info.cu_chroma_qp_offset_idx);
@@ -3893,7 +3904,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
                     .with_tree_type(TreeType::DualTreeChroma)
                     .with_palette_predictor(&mut self.palette_pred);
                 reader.decode_dual_chroma(&mut info, &mut residual, dm_mode, cclm_enabled)?;
-                self.fold_chroma_qg(&info);
+                self.record_chroma_syntax(&info);
                 info.tree = TreeType::DualTreeChroma;
                 // §8.7.1 — a DUAL_TREE_CHROMA CU's `QpY` is that of
                 // the luma CU covering the CB-centre luma location
@@ -4017,7 +4028,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
                     self.qg_delta_coded = true;
                     self.qg_delta_val = info.cu_qp_delta_val;
                 }
-                self.fold_chroma_qg(&info);
+                self.record_chroma_syntax(&info);
                 // §8.7.1 eq. 1120 — QpY from the QG's qPY_PRED + the
                 // (possibly inherited) CuQpDeltaVal, with the
                 // QpBdOffset mod-wrap. `info.cu_qp_delta_val` is then
@@ -5237,7 +5248,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
                             self.qg_delta_coded = true;
                             self.qg_delta_val = info.cu_qp_delta_val;
                         }
-                        self.fold_chroma_qg(&info);
+                        self.record_chroma_syntax(&info);
                         let qp_bd_offset = 6 * self.sps.sps_bitdepth_minus8 as i32;
                         let qp_y =
                             (self.qg_qp_y_pred + info.cu_qp_delta_val + 64 + 2 * qp_bd_offset)
@@ -5297,7 +5308,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
                         .with_tree_type(TreeType::DualTreeChroma)
                         .with_palette_predictor(&mut self.palette_pred);
                     reader.decode_dual_chroma(&mut info, &mut residual, dm_mode, cclm_enabled)?;
-                    self.fold_chroma_qg(&info);
+                    self.record_chroma_syntax(&info);
                     // §8.7.1 — for a DUAL_TREE_CHROMA CU, `QpY` is the
                     // luma quantization parameter of the luma CU
                     // covering the CB-centre luma location
@@ -12726,7 +12737,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         } else {
             None
         };
-        let is_cclm = matches!(mode_c, INTRA_LT_CCLM | INTRA_L_CCLM | INTRA_T_CCLM);
+        let is_cclm = info.uses_cclm();
         // r487 — the three planes are disjoint: borrow luma shared
         // next to the mutable chroma plane (a whole-plane copy per
         // CCLM transform block used to stand in for this).
@@ -16101,6 +16112,40 @@ mod tests {
         ));
         w.continue_slice(&right, 0, &[0; 8]).unwrap();
         assert_eq!(w.cur_slice_id, 2);
+    }
+
+    #[test]
+    fn cclm_selection_is_scoped_to_the_slice_not_the_chroma_qg() {
+        let sps = dummy_sps(1, 128, 64);
+        let pps = dummy_pps(128, 64, true);
+        let mut sh = intra_slice_header();
+        sh.sh_slice_type = SliceType::B;
+        let layout = CtuLayout::from_sps_pps(&sps, &pps);
+        let data = [0u8; 32];
+        for (tree, mode) in [
+            (TreeType::SingleTree, INTRA_LT_CCLM),
+            (TreeType::DualTreeChroma, INTRA_L_CCLM),
+            (TreeType::DualTreeChroma, INTRA_T_CCLM),
+        ] {
+            let mut w = CtuWalker::begin_slice(&layout, &sps, &pps, &sh, 0, &data).unwrap();
+            let mut info = LeafCuInfo {
+                tree: TreeType::DualTreeLuma,
+                intra_pred_mode_c: mode,
+                ..LeafCuInfo::default()
+            };
+            w.record_chroma_syntax(&info);
+            assert!(!w.used_cclm());
+            info.tree = tree;
+            w.record_chroma_syntax(&info);
+            w.arm_chroma_qg(true, 0);
+            info.intra_pred_mode_c = INTRA_PLANAR;
+            w.record_chroma_syntax(&info);
+            assert!(w.used_cclm());
+            assert!(w.continue_slice(&sh, 0, &[]).is_err());
+            assert!(w.used_cclm());
+            w.continue_slice(&sh, 0, &data).unwrap();
+            assert!(!w.used_cclm());
+        }
     }
 
     #[test]

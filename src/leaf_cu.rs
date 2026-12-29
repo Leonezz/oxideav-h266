@@ -755,6 +755,18 @@ pub struct LeafCuInfo {
     pub transform_skip_cr: bool,
 }
 
+impl LeafCuInfo {
+    /// Whether this coding unit selected a cross-component linear model
+    /// for chroma prediction (H.266 §8.4.4, Table 20).
+    pub fn uses_cclm(&self) -> bool {
+        self.tree != TreeType::DualTreeLuma
+            && matches!(
+                self.intra_pred_mode_c,
+                INTRA_LT_CCLM | INTRA_L_CCLM | INTRA_T_CCLM
+            )
+    }
+}
+
 impl Default for LeafCuInfo {
     fn default() -> Self {
         Self {
