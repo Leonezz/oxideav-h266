@@ -602,6 +602,7 @@ struct PlaneCtx<'a> {
     /// r456 — the LADF table for the luma plane (`None` for chroma /
     /// LADF off).
     ladf: Option<&'a LadfTable>,
+    slices: Option<&'a crate::ctu::SliceFilterMap<'a>>,
 }
 
 // ---------------------------------------------------------------------
@@ -736,6 +737,7 @@ pub fn apply_deblocking_clipped(
         no_filter_cols,
         no_filter_rows,
         None,
+        None,
         1,
     )
 }
@@ -760,6 +762,7 @@ pub(crate) fn apply_deblocking_regions(
     no_filter_cols: &[u32],
     no_filter_rows: &[u32],
     region: Option<&crate::alf::LfRegionMap>,
+    slices: Option<&crate::ctu::SliceFilterMap<'_>>,
     workers: usize,
 ) {
     DBG_PIC.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -802,6 +805,7 @@ pub(crate) fn apply_deblocking_regions(
             bit_depth: params.bit_depth,
             ctb_size_y,
             ladf: params.ladf.as_ref(),
+            slices,
         };
         deblock_one_direction(
             &mut ctx,
@@ -854,6 +858,7 @@ pub(crate) fn apply_deblocking_regions(
             bit_depth: params.bit_depth,
             ctb_size_y,
             ladf: None,
+            slices,
         };
         deblock_one_direction(
             &mut ctx,
@@ -1011,6 +1016,22 @@ fn deblock_one_direction(
         );
     }
     for (idx, cu) in cus.iter().enumerate() {
+        // §§8.8.3.1–2. This CU owns its upper and left (Q-side)
+        // edges and all interior edges. Keep disabled P-side CUs in
+        // the lookup grid: their samples may still be filtered.
+        if let Some(slices) = plane.slices {
+            let Some(sh) = slices.at_ctb(cu.x / plane.ctb_size_y, cu.y / plane.ctb_size_y) else {
+                continue;
+            };
+            if sh.sh_deblocking_filter_disabled_flag {
+                continue;
+            }
+            (plane.beta_offset_div2, plane.tc_offset_div2) = match plane.c_idx {
+                0 => (sh.sh_luma_beta_offset_div2, sh.sh_luma_tc_offset_div2),
+                1 => (sh.sh_cb_beta_offset_div2, sh.sh_cb_tc_offset_div2),
+                _ => (sh.sh_cr_beta_offset_div2, sh.sh_cr_tc_offset_div2),
+            };
+        }
         deblock_cu_dir(
             plane, cus, grid, mv_grid, idx as u32, cu, edge_type, no_filter, region,
         );

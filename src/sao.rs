@@ -392,7 +392,7 @@ pub fn apply_sao_clipped(
     cfg: &SaoConfig,
     tile_bounds: Option<(&[u32], &[u32])>,
 ) {
-    apply_sao_regions(out, sao_pic, cfg, tile_bounds, None, 1)
+    apply_sao_regions(out, sao_pic, cfg, tile_bounds, None, None, 1)
 }
 
 /// r456 — [`apply_sao_clipped`] with the CTB-granular slice /
@@ -404,6 +404,7 @@ pub(crate) fn apply_sao_regions(
     cfg: &SaoConfig,
     tile_bounds: Option<(&[u32], &[u32])>,
     region: Option<&crate::alf::LfRegionMap>,
+    slices: Option<&crate::ctu::SliceFilterMap<'_>>,
     workers: usize,
 ) {
     if sao_pic.is_all_not_applied() {
@@ -420,16 +421,13 @@ pub(crate) fn apply_sao_regions(
     // neighbour reads.
     let (clip_y, clip_c) = if tile_bounds.is_some() || region.is_some() {
         (
-            Some(
-                crate::alf::ClipRegions::new(
-                    tile_bounds,
-                    out.luma.width as i32,
-                    out.luma.height as i32,
-                    1,
-                    1,
-                )
-                .with_region(region),
-            ),
+            Some(crate::alf::ClipRegions::new(
+                tile_bounds,
+                out.luma.width as i32,
+                out.luma.height as i32,
+                1,
+                1,
+            )),
             Some(
                 crate::alf::ClipRegions::new(
                     tile_bounds,
@@ -438,7 +436,6 @@ pub(crate) fn apply_sao_regions(
                     sub_w,
                     sub_h,
                 )
-                .with_region(region)
                 .clamp_to_plane(out.cb.width, out.cb.height),
             ),
         )
@@ -456,6 +453,10 @@ pub(crate) fn apply_sao_regions(
         } else {
             (ctb_size_y / sub_w, ctb_size_y / sub_h, &clip_c)
         };
+        // Share the two clip views across CTBs. Both retain the
+        // tile and virtual boundaries. Only the second also checks
+        // the CTB-granular slice/subpicture map.
+        let gated = region.and_then(|_| clip.clone().map(|c| c.with_region(region)));
         for ry in 0..sao_pic.pic_height_in_ctbs_y {
             for rx in 0..sao_pic.pic_width_in_ctbs_y {
                 let p = sao_pic.get(rx, ry);
@@ -464,19 +465,37 @@ pub(crate) fn apply_sao_regions(
                     1 => &p.cb,
                     _ => &p.cr,
                 };
-                if ctb.sao_type_idx != SaoTypeIdx::NotApplied {
-                    apply_sao_ctb(
-                        plane,
-                        &pre,
-                        clip.clone(),
-                        rx,
-                        ry,
-                        n_ctb_sw,
-                        n_ctb_sh,
-                        cfg.bit_depth,
-                        ctb,
-                    );
+                if ctb.sao_type_idx == SaoTypeIdx::NotApplied {
+                    continue;
                 }
+                let mut bounds = gated.as_ref().or(clip.as_ref());
+                if let Some(slices) = slices {
+                    let Some(sh) = slices.at_ctb(rx, ry) else {
+                        continue;
+                    };
+                    let enabled = if c_idx == 0 {
+                        sh.sh_sao_luma_used_flag
+                    } else {
+                        sh.sh_sao_chroma_used_flag
+                    };
+                    if !enabled {
+                        continue;
+                    }
+                    if slices.sao_across_subpics(sh) {
+                        bounds = clip.as_ref();
+                    }
+                }
+                apply_sao_ctb(
+                    plane,
+                    &pre,
+                    bounds,
+                    rx,
+                    ry,
+                    n_ctb_sw,
+                    n_ctb_sh,
+                    cfg.bit_depth,
+                    ctb,
+                );
             }
         }
     };
@@ -517,7 +536,7 @@ pub(crate) fn apply_sao_regions(
 fn apply_sao_ctb(
     plane: &mut PicturePlane,
     pre: &[u16],
-    eo_clip: Option<crate::alf::ClipRegions>,
+    eo_clip: Option<&crate::alf::ClipRegions>,
     rx: u32,
     ry: u32,
     n_ctb_sw: u32,
@@ -546,7 +565,7 @@ fn apply_sao_ctb(
             // one filter region, a neighbour that is itself inside
             // this CTB is reachable by construction: only the CTB's
             // outer ring needs the per-sample region query.
-            let ctb_in_one_region = eo_clip.as_ref().is_some_and(|regions| {
+            let ctb_in_one_region = eo_clip.is_some_and(|regions| {
                 i_max > 0
                     && j_max > 0
                     && regions.ctb_is_one_region(
@@ -579,7 +598,7 @@ fn apply_sao_ctb(
                     // pps_loop_filter_across_tiles_enabled_flag == 0 a
                     // neighbour sample in a different tile also forces
                     // edgeIdx = 0.
-                    if let Some(regions) = &eo_clip {
+                    if let Some(regions) = eo_clip {
                         let ring = i == 0 || j == 0 || i + 1 >= i_max || j + 1 >= j_max;
                         if ring || !ctb_in_one_region {
                             outside = outside

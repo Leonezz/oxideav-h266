@@ -760,6 +760,39 @@ enum ChromaSignal<'a> {
     Converted(Vec<i32>),
 }
 
+/// Picture-coordinate ownership for §§8.8.3 and 8.8.4. Slice IDs are
+/// assigned in decode order, independent of the bitstream's local addresses.
+pub(crate) struct SliceFilterMap<'a> {
+    width: u32,
+    owners: &'a [u16],
+    headers: &'a [&'a StatefulSliceHeader],
+    sps: &'a SeqParameterSet,
+    across_slices: bool,
+}
+
+impl SliceFilterMap<'_> {
+    pub(crate) fn at_ctb(&self, x: u32, y: u32) -> Option<&StatefulSliceHeader> {
+        if x >= self.width {
+            return None;
+        }
+        let index = y.checked_mul(self.width)?.checked_add(x)?;
+        let id = *self.owners.get(index as usize)?;
+        self.headers.get(id as usize).copied()
+    }
+
+    /// §8.8.4.2 tests only the current subpicture. A subpicture
+    /// boundary is also a slice boundary.
+    pub(crate) fn sao_across_subpics(&self, sh: &StatefulSliceHeader) -> bool {
+        self.across_slices
+            && self
+                .sps
+                .subpic_info
+                .as_ref()
+                .and_then(|info| info.subpics.get(sh.curr_subpic_idx as usize))
+                .is_some_and(|sp| sp.loop_filter_across_subpic_enabled_flag)
+    }
+}
+
 /// Top-level CTU walker.
 ///
 /// A `CtuWalker` is constructed from a parsed SPS/PPS/slice-header
@@ -1149,10 +1182,9 @@ pub struct CtuWalker<'a, 'b> {
     /// `pps_loop_filter_across_slices_enabled_flag == 0` boundary
     /// derivation.
     slice_ctb_id: Vec<u16>,
-    /// `sh_lmcs_used_flag` per slice id (index = the id written into
-    /// `slice_ctb_id`) — the §8.8.2.2 "slice that contains the luma
-    /// sample" gate of the picture inverse mapping.
-    slice_lmcs_used: Vec<bool>,
+    /// §§8.8.2–4 use the header of the slice that owns each CTB.
+    /// Index by `slice_ctb_id` without copying any CABAC payload.
+    slice_headers: Vec<&'a StatefulSliceHeader>,
     /// §7.4.3.4 / §7.4.3.7 `VirtualBoundaryPosX[ ]` / `VirtualBoundaryPosY[ ]`
     /// (luma samples) when `VirtualBoundariesPresentFlag == 1`: the
     /// §8.8.3.5 bS = 0 edges, the §8.8.4.2 edgeIdx = 0 neighbours and
@@ -1491,7 +1523,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             wpp_ctx_store: None,
             palette_pred: crate::palette::PalettePredictor::new(),
             // §8.8.2.2 — slice id 0 (this constructor's slice).
-            slice_lmcs_used: vec![sh.sh_lmcs_used_flag],
+            slice_headers: vec![sh],
             virtual_boundaries: (Vec::new(), Vec::new()),
             subpic_clip: subpic_clip_bounds(sps, layout, sh),
             slice_ctb_id: vec![
@@ -1539,10 +1571,9 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
     /// Call this before replacing either reference list. The completed
     /// slice's POCs are retained for deblocking and temporal prediction.
     ///
-    /// Loop-filter-relevant slice-header fields must match the prior
-    /// slice's (the §8.8 pass runs once per picture off the LAST
-    /// header); a divergent header surfaces `Unsupported` instead of
-    /// silently filtering with the wrong parameters.
+    /// LMCS, deblocking and SAO use each CTB's own slice header.
+    /// ALF bindings, scaling-list use and chroma QP offsets still
+    /// need to match across the picture.
     pub fn continue_slice(
         &mut self,
         sh: &'a StatefulSliceHeader,
@@ -1550,9 +1581,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         cabac_payload: &'b [u8],
     ) -> Result<()> {
         let old = self.sh;
-        let filter_params_match = old.sh_sao_luma_used_flag == sh.sh_sao_luma_used_flag
-            && old.sh_sao_chroma_used_flag == sh.sh_sao_chroma_used_flag
-            && old.sh_alf_enabled_flag == sh.sh_alf_enabled_flag
+        let filter_params_match = old.sh_alf_enabled_flag == sh.sh_alf_enabled_flag
             && old.sh_alf_aps_id_luma == sh.sh_alf_aps_id_luma
             && old.sh_alf_cb_enabled_flag == sh.sh_alf_cb_enabled_flag
             && old.sh_alf_cr_enabled_flag == sh.sh_alf_cr_enabled_flag
@@ -1563,17 +1592,10 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             && old.sh_alf_cc_cr_aps_id == sh.sh_alf_cc_cr_aps_id
             && old.sh_explicit_scaling_list_used_flag == sh.sh_explicit_scaling_list_used_flag
             && old.sh_cb_qp_offset == sh.sh_cb_qp_offset
-            && old.sh_cr_qp_offset == sh.sh_cr_qp_offset
-            && old.sh_deblocking_filter_disabled_flag == sh.sh_deblocking_filter_disabled_flag
-            && old.sh_luma_beta_offset_div2 == sh.sh_luma_beta_offset_div2
-            && old.sh_luma_tc_offset_div2 == sh.sh_luma_tc_offset_div2
-            && old.sh_cb_beta_offset_div2 == sh.sh_cb_beta_offset_div2
-            && old.sh_cb_tc_offset_div2 == sh.sh_cb_tc_offset_div2
-            && old.sh_cr_beta_offset_div2 == sh.sh_cr_beta_offset_div2
-            && old.sh_cr_tc_offset_div2 == sh.sh_cr_tc_offset_div2;
+            && old.sh_cr_qp_offset == sh.sh_cr_qp_offset;
         if !filter_params_match {
             return Err(Error::unsupported(
-                "h266 CTU walker: per-slice loop-filter parameter divergence within one                  picture is not walked yet (the §8.8 pass runs once per picture)",
+                "h266 CTU walker: per-slice ALF, scaling list or chroma QP changes are unsupported",
             ));
         }
         if self.cur_slice_id == u16::MAX - 1 {
@@ -1586,13 +1608,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
                 .map(|list| list.iter().map(|picture| picture.poc).collect()),
         );
         self.cur_slice_id += 1;
-        // §8.8.2.2 — remember this slice's sh_lmcs_used_flag for the
-        // per-sample inverse-mapping gate of the §8.8.1 step-1 pass.
-        let sid = self.cur_slice_id as usize;
-        if self.slice_lmcs_used.len() <= sid {
-            self.slice_lmcs_used.resize(sid + 1, false);
-        }
-        self.slice_lmcs_used[sid] = sh.sh_lmcs_used_flag;
+        self.slice_headers.push(sh);
         let slice_qp = SliceQpY::derive(self.sps, self.pps, sh, ph_qp_delta);
         self.init_type = match sh.sh_slice_type {
             SliceType::I => 0,
@@ -13649,16 +13665,16 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         if let Some(l) = self
             .lmcs
             .as_ref()
-            .filter(|_| cur_lmcs || self.slice_lmcs_used.iter().any(|&b| b))
+            .filter(|_| self.slice_headers.iter().any(|sh| sh.sh_lmcs_used_flag))
         {
             let plane = &mut out.luma;
             let ctb = self.layout.ctb_size_y as usize;
             let w_ctbs = self.layout.pic_width_in_ctbs_y as usize;
             for (cell, &sid) in self.slice_ctb_id.iter().enumerate() {
                 if !self
-                    .slice_lmcs_used
+                    .slice_headers
                     .get(sid as usize)
-                    .copied()
+                    .map(|sh| sh.sh_lmcs_used_flag)
                     .unwrap_or(cur_lmcs)
                 {
                     continue;
@@ -13773,8 +13789,18 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         } else {
             None
         };
+        let slices = (self.slice_headers.len() > 1).then_some(SliceFilterMap {
+            width: self.layout.pic_width_in_ctbs_y,
+            owners: &self.slice_ctb_id,
+            headers: &self.slice_headers,
+            sps: self.sps,
+            across_slices: self.pps.pps_loop_filter_across_slices_enabled_flag,
+        });
         let disabled = self.pps.pps_deblocking_filter_disabled_flag
-            || self.sh.sh_deblocking_filter_disabled_flag;
+            || self
+                .slice_headers
+                .iter()
+                .all(|sh| sh.sh_deblocking_filter_disabled_flag);
         let params = DeblockParams {
             disabled,
             luma_beta_offset_div2: self.sh.sh_luma_beta_offset_div2,
@@ -13873,15 +13899,17 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             &no_filter_cols,
             &no_filter_rows,
             lf_region.as_ref(),
+            slices.as_ref(),
             self.loop_filter_workers.max(1),
         );
-        // SAO (§8.8.4) — runs after deblocking per §8.8.4.1. Per-CTB
-        // SaoTypeIdx / SaoEoClass / SaoOffsetVal arrays come from
-        // `sao_picture`, which the round-13 walker leaves at the empty
-        // default unless an integration test explicitly populates it.
+        // §8.8.4.1. Select the planes once. Each CTB uses its own
+        // slice's flags and offsets against the deblocked samples.
         let sao_cfg = SaoConfig {
-            luma_used: self.sh.sh_sao_luma_used_flag,
-            chroma_used: self.sh.sh_sao_chroma_used_flag
+            luma_used: self.slice_headers.iter().any(|sh| sh.sh_sao_luma_used_flag),
+            chroma_used: self
+                .slice_headers
+                .iter()
+                .any(|sh| sh.sh_sao_chroma_used_flag)
                 && !crate::deblock::dbg_skip_stage("sao_c"),
             bit_depth,
             ctb_log2_size_y: self.layout.ctb_log2_size_y,
@@ -13895,6 +13923,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
                 .as_ref()
                 .map(|(c, r)| (c.as_slice(), r.as_slice())),
             lf_region.as_ref(),
+            slices.as_ref(),
             self.loop_filter_workers.max(1),
         );
         // ALF (§8.8.5) — runs after SAO per §8.8.5.1. Gated on
@@ -15461,6 +15490,160 @@ mod tests {
             differ,
             "DMVR+BDOF reconstruction must differ from the unrefined baseline"
         );
+    }
+
+    fn filter_columns(across: &[bool]) -> (SeqParameterSet, PicParameterSet) {
+        use crate::sps::{SubpicEntry, SubpicInfo};
+        let count = across.len() as u32;
+        let mut sps = dummy_sps(0, 32 * count, 32);
+        sps.sps_subpic_info_present_flag = true;
+        sps.subpic_info = Some(SubpicInfo {
+            num_subpics_minus1: count - 1,
+            subpics: across
+                .iter()
+                .enumerate()
+                .map(|(x, &enabled)| SubpicEntry {
+                    ctu_top_left_x: x as u32,
+                    loop_filter_across_subpic_enabled_flag: enabled,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        let mut pps = dummy_pps(32 * count, 32, false);
+        pps.pps_loop_filter_across_slices_enabled_flag = true;
+        pps.partition = Some(PicPartition {
+            col_width_ctbs: vec![1; across.len()],
+            row_height_ctbs: vec![1],
+            num_tiles_in_pic: count,
+            pps_loop_filter_across_tiles_enabled_flag: true,
+            ..Default::default()
+        });
+        (sps, pps)
+    }
+
+    #[test]
+    fn deblocking_uses_each_q_side_and_preserves_disabled_p_side_records() {
+        let (sps, pps) = filter_columns(&[true; 4]);
+        let layout = CtuLayout::from_sps_pps(&sps, &pps);
+        let headers = [(0, 0), (1, 12), (2, -12), (3, 0)].map(|(i, offset)| StatefulSliceHeader {
+            curr_subpic_idx: i,
+            pic_level_slice_idx: i,
+            sh_deblocking_filter_disabled_flag: offset == 0,
+            sh_luma_beta_offset_div2: offset,
+            sh_luma_tc_offset_div2: offset,
+            sh_cb_beta_offset_div2: -offset,
+            sh_cb_tc_offset_div2: -offset,
+            sh_cr_beta_offset_div2: offset,
+            sh_cr_tc_offset_div2: offset,
+            ..intra_slice_header()
+        });
+        let mut w = CtuWalker::begin_slice(&layout, &sps, &pps, &headers[0], 0, &[0; 8]).unwrap();
+        for (i, header) in headers.iter().enumerate() {
+            if i != 0 {
+                w.continue_slice(header, 0, &[0; 8]).unwrap();
+            }
+            let pos = w.begin_reconstruction_ctu(0).unwrap();
+            w.deblock_cus.push(DeblockCu {
+                x: pos.x0,
+                y: 0,
+                w: 32,
+                h: 32,
+                qp_y: 12,
+                intra: true,
+                tu_y_coded: true,
+                tu_cb_coded: true,
+                tu_cr_coded: true,
+                bdpcm_luma: false,
+                bdpcm_chroma: false,
+                qp_c: crate::deblock::DEBLOCK_QP_C_LEGACY,
+                tu_c_res_mode: 0,
+                plt: false,
+                ciip: false,
+                ibc: false,
+                num_sb: None,
+                tu64: None,
+                tb_split: None,
+            });
+        }
+        let mut pic = PictureBuffer::yuv420_filled(128, 32, 0);
+        for plane in [&mut pic.luma, &mut pic.cb, &mut pic.cr] {
+            for row in plane.samples.chunks_mut(plane.stride) {
+                for (i, ctb) in row.chunks_mut(plane.width / 4).enumerate() {
+                    ctb.fill(100 + 3 * i as u16);
+                }
+            }
+        }
+        w.apply_in_loop_filters(&mut pic).unwrap();
+        for (plane, changes) in [
+            (&pic.luma, [true, false, false]),
+            (&pic.cb, [false, true, false]),
+            (&pic.cr, [true, false, false]),
+        ] {
+            for (i, changed) in changes.into_iter().enumerate() {
+                let x = (i + 1) * plane.width / 4;
+                let left = 100 + 3 * i as u16;
+                assert_eq!(plane.samples[x - 1] > left, changed);
+                assert_eq!(plane.samples[x] < left + 3, changed);
+            }
+        }
+    }
+
+    #[test]
+    fn sao_uses_local_components_and_the_current_subpicture_gate() {
+        use crate::sao::{SaoCtb, SaoCtbParams, SaoEoClass};
+        let (sps, mut pps) = filter_columns(&[true, false]);
+        let left = StatefulSliceHeader {
+            sh_sao_luma_used_flag: true,
+            ..intra_slice_header()
+        };
+        let right = StatefulSliceHeader {
+            curr_subpic_idx: 1,
+            pic_level_slice_idx: 1,
+            sh_sao_chroma_used_flag: true,
+            ..intra_slice_header()
+        };
+        for (across_slices, virtual_boundary, expected) in
+            [(true, false, 83), (false, false, 80), (true, true, 80)]
+        {
+            pps.pps_loop_filter_across_slices_enabled_flag = across_slices;
+            let layout = CtuLayout::from_sps_pps(&sps, &pps);
+            let mut w = CtuWalker::begin_slice(&layout, &sps, &pps, &left, 0, &[0; 8]).unwrap();
+            w.begin_reconstruction_ctu(0).unwrap();
+            w.continue_slice(&right, 0, &[0; 8]).unwrap();
+            w.begin_reconstruction_ctu(0).unwrap();
+            if virtual_boundary {
+                w.set_virtual_boundaries(vec![32], vec![]);
+            }
+            // Populate both components even where the owning header disables them.
+            let edge = SaoCtb::edge_offset(SaoEoClass::Horizontal, [3; 4], 8);
+            let mut sao = SaoPicture::empty(2, 1);
+            for x in 0..2 {
+                sao.set(
+                    x,
+                    0,
+                    SaoCtbParams {
+                        luma: edge,
+                        cb: edge,
+                        cr: edge,
+                    },
+                );
+            }
+            w.set_sao_picture(sao).unwrap();
+            let mut pic = PictureBuffer::yuv420_filled(64, 32, 100);
+            for x in [31, 40] {
+                pic.luma.samples[x] = 80;
+            }
+            for x in [8, 16, 20] {
+                pic.cb.samples[x] = 80;
+            }
+            w.apply_in_loop_filters(&mut pic).unwrap();
+            assert_eq!(pic.luma.samples[31], expected);
+            assert_eq!(pic.luma.samples[40], 80);
+            assert_eq!(pic.cb.samples[8], 80);
+            assert_eq!(pic.cb.samples[16], 80);
+            assert_eq!(pic.cb.samples[20], 83);
+        }
     }
 
     #[test]
