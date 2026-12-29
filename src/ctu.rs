@@ -9213,24 +9213,17 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
     /// CB is not affine (`MotionModelIdc == 0` ⇒ the §8.5.5.7 gate
     /// fails). The §6.4.4 availability is satisfied by construction: the
     /// store only carries CBs already decoded in slice raster order, so
-    /// any non-`None` cell is causally available to the current CU. The
-    /// §8.5.5.7 parallel-merge suppression (eq. 60) is folded in by the
-    /// caller via `available`.
+    /// any non-`None` cell is causally available to the current CU.
+    /// §8.5.5.2 adds a parallel merge region check for merge only.
+    /// Explicit affine prediction (§8.5.5.7) uses §6.4.4 directly.
     fn affine_neighbour_query(
         &self,
         xnb: i32,
         ynb: i32,
-        xcb: i32,
-        ycb: i32,
     ) -> Option<crate::affine_amvp::NeighbourAffineQuery> {
         let rec = self.affine_cpmv_field.get_at_luma(xnb, ynb)?;
-        // §8.5.5.7 parallel-merge suppression (eq. 60): a neighbour in
-        // the same Log2ParMrgLevel region as the current CU is
-        // unavailable. ParMrgLevel masks the low bits of the position.
-        let par = self.log2_par_mrg_level;
-        let same_par = (xcb >> par) == (xnb >> par) && (ycb >> par) == (ynb >> par);
         Some(crate::affine_amvp::NeighbourAffineQuery {
-            available: !same_par,
+            available: true,
             pred_flag_l0: rec.pred_flag_l0,
             pred_flag_l1: rec.pred_flag_l1,
             ref_idx_l0: rec.ref_idx_l0,
@@ -9275,7 +9268,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         num_cp_mv: u32,
     ) -> Option<crate::affine_amvp::AffineMvpCandidate> {
         for &(xnb, ynb) in positions {
-            let Some(nb) = self.affine_neighbour_query(xnb, ynb, xcb, ycb) else {
+            let Some(nb) = self.affine_neighbour_query(xnb, ynb) else {
                 continue;
             };
             let is_boundary = self.affine_is_ctu_boundary_above(nb.ynb, nb.nb_h, ycb);
@@ -9459,13 +9452,14 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             AffineMergeCandidate, InheritedAffineCandidate, InheritedAffineGeom,
             NeighbourCpmvSource, derive_inherited_affine_cpmvs,
         };
+        let par = self.log2_par_mrg_level;
         for &(xnb, ynb) in positions {
-            let Some(nb) = self.affine_neighbour_query(xnb, ynb, xcb, ycb) else {
-                continue;
-            };
-            if !nb.available {
+            if (xcb >> par) == (xnb >> par) && (ycb >> par) == (ynb >> par) {
                 continue;
             }
+            let Some(nb) = self.affine_neighbour_query(xnb, ynb) else {
+                continue;
+            };
             // The neighbour must itself be affine (`MotionModelIdc > 0`).
             // `affine_neighbour_query` only returns a record for cells
             // that carry an affine CB; a translational neighbour yields
@@ -17738,6 +17732,39 @@ mod tests {
             .inherited_affine_merge_candidates(16, 16, 16, 16)
             .unwrap();
         assert!(a.available && !b.available);
+
+        // For the same left CB, explicit affine prediction (§8.5.5.7)
+        // uses §6.4.4, while merge (§8.5.5.2) excludes the whole region.
+        let ctx = crate::affine_amvp::AffineMvpRefContext {
+            list: crate::affine_amvp::RefList::L0,
+            current_ref_poc: -1,
+            poc_of_l0_ref: &|idx| (idx == 0).then_some(-1),
+            poc_of_l1_ref: &|_| None,
+        };
+        let predictor = |w: &CtuWalker<'_, '_>| {
+            w.derive_inherited_affine_side(
+                &[(15, 32), (15, 31)],
+                16,
+                16,
+                16,
+                16,
+                &ctx,
+                crate::amvr::AmvrShift(0),
+                2,
+            )
+        };
+        let reference = predictor(&walker).expect("available left neighbour");
+        assert_ne!(reference.cp_mvs[0], MotionVector::ZERO);
+        let previous_level = walker.log2_par_mrg_level;
+        for level in 2..=6 {
+            walker.log2_par_mrg_level = level;
+            assert_eq!(predictor(&walker), Some(reference));
+            let [left, _] = walker
+                .inherited_affine_merge_candidates(16, 16, 16, 16)
+                .unwrap();
+            assert_eq!(left.available, level <= 4);
+        }
+        walker.log2_par_mrg_level = previous_level;
         let [left, above] = walker
             .inherited_affine_merge_candidates(0, 32, 16, 16)
             .unwrap();

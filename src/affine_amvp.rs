@@ -178,11 +178,9 @@ impl AffineMvpCandidate {
 /// One neighbour CB carrying its affine state — input to the §8.5.5.7
 /// inherited A / B scan and to the §8.5.5.8 constructed CPMVP derivation.
 ///
-/// The §6.4.4 neighbour-availability table is folded into
-/// [`Self::available`] by the caller (the CTU walker), AND-ed with the
-/// parallel-merge-level suppression (`xCb >> Log2ParMrgLevel ==
-/// xNbN >> Log2ParMrgLevel && yCb >> Log2ParMrgLevel == yNbN >>
-/// Log2ParMrgLevel ⇒ availableN = FALSE`, eq. 60). For inherited-scan
+/// The caller supplies §6.4.4 availability in [`Self::available`].
+/// §8.5.5.7 does not impose the parallel merge region restriction
+/// used to construct the merge list in §8.5.5.2. For inherited-scan
 /// purposes a translational neighbour (`motion_model.is_translational()`)
 /// is rejected by §8.5.5.7's "MotionModelIdc > 0" gate — but the
 /// constructed-CPMVP derivation in §8.5.5.8 accepts translational
@@ -190,8 +188,7 @@ impl AffineMvpCandidate {
 /// not the CPMV record).
 #[derive(Clone, Copy, Debug)]
 pub struct NeighbourAffineQuery {
-    /// `availableN` per the §6.4.4 derivation — AND'd with the
-    /// parallel-merge-level suppression (eq. 60).
+    /// `availableN` per the §6.4.4 derivation.
     pub available: bool,
     /// `predFlagL0[xNb][yNb]` — true iff the neighbour predicts on L0.
     pub pred_flag_l0: bool,
