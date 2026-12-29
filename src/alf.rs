@@ -43,10 +43,13 @@
 
 use crate::alf_syntax::AlfSyntaxConfig;
 use crate::aps::{
-    ALF_CC_NUM_COEFF, ALF_CHROMA_NUM_COEFF, ALF_LUMA_NUM_COEFF, AlfApsData, NUM_ALF_FILTERS,
+    ALF_CC_NUM_COEFF, ALF_CHROMA_NUM_COEFF, ALF_LUMA_NUM_COEFF, AdaptationParameterSet, AlfApsData,
+    ApsParamsType, NUM_ALF_FILTERS,
 };
 use crate::reconstruct::{PictureBuffer, PicturePlane};
 use crate::slice_header::StatefulSliceHeader;
+use crate::sps::SeqParameterSet;
+use crate::tile_scan::TileScan;
 use oxideav_core::{Error, Result};
 
 /// Per-CTB ALF on/off + filter-selection record for one CTB position.
@@ -149,6 +152,31 @@ pub struct AlfConfig {
 }
 
 impl AlfConfig {
+    pub(crate) fn for_slices<'a>(
+        sps: &SeqParameterSet,
+        ctb_log2_size_y: u32,
+        headers: impl Iterator<Item = &'a StatefulSliceHeader>,
+    ) -> Self {
+        let mut cfg = Self {
+            alf_enabled: false,
+            cb_enabled: false,
+            cr_enabled: false,
+            cc_cb_enabled: false,
+            cc_cr_enabled: false,
+            bit_depth: sps.bit_depth_y(),
+            ctb_log2_size_y,
+            chroma_format_idc: u32::from(sps.sps_chroma_format_idc),
+        };
+        for sh in headers.filter(|sh| sh.sh_alf_enabled_flag) {
+            cfg.alf_enabled = true;
+            cfg.cb_enabled |= sh.sh_alf_cb_enabled_flag;
+            cfg.cr_enabled |= sh.sh_alf_cr_enabled_flag;
+            cfg.cc_cb_enabled |= sh.sh_alf_cc_cb_enabled_flag;
+            cfg.cc_cr_enabled |= sh.sh_alf_cc_cr_enabled_flag;
+        }
+        cfg
+    }
+
     fn chroma_subsampling(&self) -> (u32, u32) {
         match self.chroma_format_idc {
             1 => (2, 2),
@@ -203,6 +231,24 @@ const ALF_APS_SLOTS: usize = 8;
 pub(crate) struct AlfApsTable<'a>([Option<&'a AlfApsData>; ALF_APS_SLOTS]);
 
 impl<'a> AlfApsTable<'a> {
+    pub(crate) fn active(sets: &'a [AdaptationParameterSet]) -> Result<Self> {
+        if sets
+            .iter()
+            .any(|aps| aps.aps_params_type == ApsParamsType::Alf && aps.alf_data.is_none())
+        {
+            return Err(Error::invalid("h266 ALF: empty active APS"));
+        }
+        Self::new(
+            sets.iter()
+                .filter(|aps| aps.aps_params_type == ApsParamsType::Alf)
+                .filter_map(|aps| {
+                    aps.alf_data
+                        .as_ref()
+                        .map(|data| (aps.aps_adaptation_parameter_set_id, data))
+                }),
+        )
+    }
+
     pub(crate) fn new(sets: impl IntoIterator<Item = (u8, &'a AlfApsData)>) -> Result<Self> {
         let mut slots = [None; ALF_APS_SLOTS];
         for (id, data) in sets {
@@ -287,6 +333,206 @@ impl<'a> AlfApsTable<'a> {
             cfg.alf_cc_cr_filters_signalled_minus1 = (cr.cc_cr_coeff.len() - 1) as u8;
         }
         Ok(Some(cfg))
+    }
+}
+
+/// ALF for a complete picture reconstructed by separate rectangular
+/// slice or tile readers. Uses the original §6.5.1 CTB owners for the
+/// one post-SAO pass (§8.8.5), independent of reader creation order.
+/// For multiple subpictures use [crate::ctu::CtuWalker::set_slice_alf_aps].
+pub struct RectangularAlf<'a> {
+    scan: &'a TileScan,
+    headers: &'a [StatefulSliceHeader],
+    aps: AlfApsTable<'a>,
+    cfg: AlfConfig,
+}
+
+impl<'a> RectangularAlf<'a> {
+    /// Supply the picture's derived scan, headers in picture-level slice
+    /// order, and unique active APS slots (excluding current suffix APSs).
+    /// No second picture-sized ownership map is allocated.
+    pub fn try_new(
+        sps: &SeqParameterSet,
+        scan: &'a TileScan,
+        headers: &'a [StatefulSliceHeader],
+        sets: &'a [AdaptationParameterSet],
+    ) -> Result<Self> {
+        let owners = &scan.ctb_to_slice_idx;
+        if !scan.rect_slices
+            || scan.num_slices_in_subpic != [headers.len() as u32]
+            || sps
+                .subpic_info
+                .as_ref()
+                .is_some_and(|info| info.num_subpics_minus1 != 0)
+            || sps.sps_bitdepth_minus8 > 8
+            || headers.is_empty()
+            || headers.len() != scan.ctb_addr_in_slice.len()
+            || scan.ctb_addr_in_slice.iter().map(Vec::len).sum::<usize>() != owners.len()
+            || owners.iter().any(|&id| id as usize >= headers.len())
+            || scan
+                .pic_width_in_ctbs
+                .checked_mul(scan.pic_height_in_ctbs)
+                .is_none_or(|n| n == 0 || n as usize != owners.len())
+            || sps.sps_log2_ctu_size_minus5 > 2
+            || sps.sps_chroma_format_idc > 3
+        {
+            return Err(Error::invalid(
+                "h266 ALF: invalid rectangular picture layout",
+            ));
+        }
+        // §6.5.1 lists tiles in raster order, then CTBs in raster
+        // order inside each tile. Together with ownership and total
+        // length this proves complete, disjoint coverage without a bitmap.
+        let order = |addr: u32| {
+            let x = (addr % scan.pic_width_in_ctbs) as usize;
+            let y = (addr / scan.pic_width_in_ctbs) as usize;
+            Some((
+                *scan.ctb_to_tile_row_idx.get(y)?,
+                *scan.ctb_to_tile_col_idx.get(x)?,
+                addr,
+            ))
+        };
+        let aps = AlfApsTable::active(sets)?;
+        for (i, (sh, cells)) in headers.iter().zip(&scan.ctb_addr_in_slice).enumerate() {
+            if sh.pic_level_slice_idx as usize != i
+                || sh.curr_subpic_idx != 0
+                || scan.pic_level_slice_idx(sh.curr_subpic_idx, sh.sh_slice_address)?
+                    != sh.pic_level_slice_idx
+                || cells.is_empty()
+                || !cells
+                    .iter()
+                    .copied()
+                    .map(order)
+                    .is_sorted_by(|a, b| matches!((a, b), (Some(l), Some(r)) if l < r))
+                || cells
+                    .iter()
+                    .any(|&addr| owners.get(addr as usize) != Some(&sh.pic_level_slice_idx))
+            {
+                return Err(Error::invalid(
+                    "h266 ALF: inconsistent rectangular slice owner",
+                ));
+            }
+            aps.syntax(sh, sps.sps_chroma_format_idc)?;
+        }
+        let cfg = AlfConfig::for_slices(
+            sps,
+            u32::from(sps.sps_log2_ctu_size_minus5) + 5,
+            headers.iter(),
+        );
+        Ok(Self {
+            scan,
+            headers,
+            aps,
+            cfg,
+        })
+    }
+
+    /// §7.3.11.2. Start each local reader with its own slice syntax,
+    /// including chroma alternative and CC-ALF filter counts.
+    pub fn syntax(&self, slice: usize) -> Result<Option<AlfSyntaxConfig>> {
+        let sh = self
+            .headers
+            .get(slice)
+            .ok_or_else(|| Error::invalid("h266 ALF: slice index out of range"))?;
+        self.aps.syntax(sh, self.cfg.chroma_format_idc as u8)
+    }
+
+    // Public readers may supply CTB decisions directly. Reject an
+    // out-of-list index before touching the output, even on a late CTB.
+    fn check_decisions(&self, picture: &AlfPicture) -> Result<()> {
+        for (&owner, p) in self.scan.ctb_to_slice_idx.iter().zip(&picture.ctbs) {
+            let valid = match self.syntax(owner as usize)? {
+                None => !p.luma_on && !p.cb_on && !p.cr_on && p.cc_cb_idc == 0 && p.cc_cr_idc == 0,
+                Some(c) => {
+                    (!p.luma_on
+                        || p.luma_filt_set_idx
+                            < crate::alf_fixed::ALF_CLASS_TO_FILT_MAP.len() as u8
+                                + c.sh_num_alf_aps_ids_luma)
+                        && (!p.cb_on
+                            || (c.cb_enabled
+                                && p.cb_alt_idx <= c.alf_chroma_num_alt_filters_minus1))
+                        && (!p.cr_on
+                            || (c.cr_enabled
+                                && p.cr_alt_idx <= c.alf_chroma_num_alt_filters_minus1))
+                        && (p.cc_cb_idc == 0
+                            || (c.cc_cb_enabled
+                                && p.cc_cb_idc <= c.alf_cc_cb_filters_signalled_minus1 + 1))
+                        && (p.cc_cr_idc == 0
+                            || (c.cc_cr_enabled
+                                && p.cc_cr_idc <= c.alf_cc_cr_filters_signalled_minus1 + 1))
+                }
+            };
+            if !valid {
+                return Err(Error::invalid(
+                    "h266 ALF: CTB selection outside owning slice",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply once to the completed post-SAO picture. CTB decisions must
+    /// use full-picture coordinates. Pass the effective horizontal and
+    /// vertical clip boundaries in luma samples as in [apply_alf_clipped].
+    pub fn apply_clipped(
+        &self,
+        out: &mut PictureBuffer,
+        picture: &AlfPicture,
+        bounds: Option<(&[u32], &[u32])>,
+    ) -> Result<()> {
+        let w = self.scan.pic_width_in_ctbs;
+        let h = self.scan.pic_height_in_ctbs;
+        let ctb = 1usize << self.cfg.ctb_log2_size_y;
+        if picture.pic_width_in_ctbs_y != w
+            || picture.pic_height_in_ctbs_y != h
+            || picture.ctbs.len() != self.scan.ctb_to_slice_idx.len()
+            || out.luma.width.div_ceil(ctb) != w as usize
+            || out.luma.height.div_ceil(ctb) != h as usize
+        {
+            return Err(Error::invalid("h266 ALF: picture does not match CTB grid"));
+        }
+        let valid_plane = |p: &PicturePlane, sx: u32, sy: u32| {
+            p.bit_depth == self.cfg.bit_depth
+                && p.width == out.luma.width.div_ceil(sx as usize)
+                && p.height == out.luma.height.div_ceil(sy as usize)
+                && p.stride >= p.width
+                && p.stride
+                    .checked_mul(p.height)
+                    .is_some_and(|n| n <= p.samples.len())
+        };
+        let (sx, sy) = self.cfg.chroma_subsampling();
+        if !valid_plane(&out.luma, 1, 1)
+            || (self.cfg.chroma_format_idc != 0
+                && (!valid_plane(&out.cb, sx, sy) || !valid_plane(&out.cr, sx, sy)))
+        {
+            return Err(Error::invalid("h266 ALF: incompatible picture planes"));
+        }
+        if let Some((cols, rows)) = bounds {
+            for (axis, extent) in [(cols, out.luma.width), (rows, out.luma.height)] {
+                if axis.first() != Some(&0)
+                    || axis.last().copied().map(|n| n as usize) != Some(extent)
+                    || axis.windows(2).any(|pair| pair[0] >= pair[1])
+                {
+                    return Err(Error::invalid("h266 ALF: invalid clip boundaries"));
+                }
+            }
+        }
+        self.check_decisions(picture)?;
+        let owners = crate::ctu::SliceFilterMap::Rectangular {
+            scan: self.scan,
+            headers: self.headers,
+        };
+        apply_alf_regions_with_workers(
+            out,
+            picture,
+            &self.cfg,
+            AlfSource::ById(&self.aps),
+            bounds,
+            None,
+            Some(&owners),
+            1,
+        );
+        Ok(())
     }
 }
 

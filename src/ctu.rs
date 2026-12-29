@@ -68,7 +68,7 @@
 use oxideav_core::{Error, Result};
 
 use crate::alf::{AlfApsBinding, AlfApsTable, AlfConfig, AlfPicture, AlfSource};
-use crate::aps::{AdaptationParameterSet, AlfApsData, ApsParamsType};
+use crate::aps::{AdaptationParameterSet, AlfApsData};
 use crate::bdof::{bdof_refine_into, bdof_used_flag};
 use crate::cabac::ArithDecoder;
 use crate::cclm::{CclmInputs, LumaPlane, predict_cclm};
@@ -761,36 +761,57 @@ enum ChromaSignal<'a> {
     Converted(Vec<i32>),
 }
 
-/// Picture-coordinate ownership for §§8.8.3 and 8.8.4. Slice IDs are
-/// assigned in decode order, independent of the bitstream's local addresses.
-pub(crate) struct SliceFilterMap<'a> {
-    width: u32,
-    owners: &'a [u16],
-    headers: &'a [&'a StatefulSliceHeader],
-    sps: &'a SeqParameterSet,
-    across_slices: bool,
+/// Picture-coordinate ownership for §§8.8.3–5. The walker assigns
+/// decode-order IDs. A separate rectangular pass uses the picture-level
+/// slice indices already derived by §6.5.1, never local slice addresses.
+pub(crate) enum SliceFilterMap<'a> {
+    Walked {
+        width: u32,
+        owners: &'a [u16],
+        headers: &'a [&'a StatefulSliceHeader],
+        sps: &'a SeqParameterSet,
+        across_slices: bool,
+    },
+    Rectangular {
+        scan: &'a crate::tile_scan::TileScan,
+        headers: &'a [StatefulSliceHeader],
+    },
 }
 
 impl SliceFilterMap<'_> {
     pub(crate) fn at_ctb(&self, x: u32, y: u32) -> Option<&StatefulSliceHeader> {
-        if x >= self.width {
-            return None;
+        let index = |width| {
+            (x < width).then_some(())?;
+            y.checked_mul(width)?.checked_add(x).map(|i| i as usize)
+        };
+        match self {
+            Self::Walked {
+                width,
+                owners,
+                headers,
+                ..
+            } => headers.get(*owners.get(index(*width)?)? as usize).copied(),
+            Self::Rectangular { scan, headers } => {
+                headers.get(*scan.ctb_to_slice_idx.get(index(scan.pic_width_in_ctbs)?)? as usize)
+            }
         }
-        let index = y.checked_mul(self.width)?.checked_add(x)?;
-        let id = *self.owners.get(index as usize)?;
-        self.headers.get(id as usize).copied()
     }
 
     /// §§8.8.4.2 and 8.8.5.5 test only the current subpicture.
-    /// A subpicture boundary is also a slice boundary.
+    /// The separate rectangular pass has a single subpicture.
     pub(crate) fn filter_across_subpics(&self, sh: &StatefulSliceHeader) -> bool {
-        self.across_slices
-            && self
-                .sps
-                .subpic_info
-                .as_ref()
-                .and_then(|info| info.subpics.get(sh.curr_subpic_idx as usize))
-                .is_some_and(|sp| sp.loop_filter_across_subpic_enabled_flag)
+        let Self::Walked {
+            sps,
+            across_slices: true,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        sps.subpic_info
+            .as_ref()
+            .and_then(|info| info.subpics.get(sh.curr_subpic_idx as usize))
+            .is_some_and(|sp| sp.loop_filter_across_subpic_enabled_flag)
     }
 }
 
@@ -1718,27 +1739,17 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
     /// Each slice supplies its own ordered IDs and component switches for
     /// both CABAC and filtering. Finish with [Self::apply_in_loop_filters].
     pub fn set_slice_alf_aps(&mut self, sets: &'a [AdaptationParameterSet]) -> Result<()> {
-        if sets
-            .iter()
-            .any(|aps| aps.aps_params_type == ApsParamsType::Alf && aps.alf_data.is_none())
-        {
-            return Err(Error::invalid("h266 ALF: empty active APS"));
-        }
-        self.bind_alf_slots(
-            sets.iter()
-                .filter(|aps| aps.aps_params_type == ApsParamsType::Alf)
-                .filter_map(|aps| {
-                    aps.alf_data
-                        .as_ref()
-                        .map(|data| (aps.aps_adaptation_parameter_set_id, data))
-                }),
-        )
+        self.bind_alf_table(AlfApsTable::active(sets)?)
     }
 
     pub(crate) fn bind_alf_slots(
         &mut self,
         sets: impl IntoIterator<Item = (u8, &'a AlfApsData)>,
     ) -> Result<()> {
+        self.bind_alf_table(AlfApsTable::new(sets)?)
+    }
+
+    fn bind_alf_table(&mut self, aps: AlfApsTable<'a>) -> Result<()> {
         if self.cur_slice_id != 0
             || self.alf_syntax_cfg.is_some()
             || matches!(self.alf, WalkerAlf::ById(_))
@@ -1748,7 +1759,6 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
                 "h266 ALF: bind APSs once before the first slice",
             ));
         }
-        let aps = AlfApsTable::new(sets)?;
         let cfg = aps.syntax(self.sh, self.sps.sps_chroma_format_idc)?;
         self.alf = WalkerAlf::ById(aps);
         self.install_alf_syntax(cfg);
@@ -13900,7 +13910,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         } else {
             None
         };
-        let owners = SliceFilterMap {
+        let owners = SliceFilterMap::Walked {
             width: self.layout.pic_width_in_ctbs_y,
             owners: &self.slice_ctb_id,
             headers: &self.slice_headers,
@@ -14040,26 +14050,22 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         );
         // §8.8.5. Every CTB uses its owner's component gates. The
         // picture flags only skip entire unused stages.
-        let any = |gate: fn(&StatefulSliceHeader) -> bool| {
-            self.slice_headers
-                .iter()
-                .any(|sh| sh.sh_alf_enabled_flag && gate(sh))
-        };
-        if !any(|_| true) {
+        let mut alf_cfg = AlfConfig::for_slices(
+            self.sps,
+            self.layout.ctb_log2_size_y,
+            self.slice_headers.iter().copied(),
+        );
+        if !alf_cfg.alf_enabled {
             return Ok(());
         }
-        let chroma = !crate::deblock::dbg_skip_stage("alf_c");
-        let cc = !crate::deblock::dbg_skip_stage("ccalf");
-        let alf_cfg = AlfConfig {
-            alf_enabled: true,
-            cb_enabled: chroma && any(|sh| sh.sh_alf_cb_enabled_flag),
-            cr_enabled: chroma && any(|sh| sh.sh_alf_cr_enabled_flag),
-            cc_cb_enabled: cc && any(|sh| sh.sh_alf_cc_cb_enabled_flag),
-            cc_cr_enabled: cc && any(|sh| sh.sh_alf_cc_cr_enabled_flag),
-            bit_depth,
-            ctb_log2_size_y: self.layout.ctb_log2_size_y,
-            chroma_format_idc: self.sps.sps_chroma_format_idc as u32,
-        };
+        if crate::deblock::dbg_skip_stage("alf_c") {
+            alf_cfg.cb_enabled = false;
+            alf_cfg.cr_enabled = false;
+        }
+        if crate::deblock::dbg_skip_stage("ccalf") {
+            alf_cfg.cc_cb_enabled = false;
+            alf_cfg.cc_cr_enabled = false;
+        }
         crate::alf::apply_alf_regions_with_workers(
             out,
             &self.alf_picture,
@@ -15915,6 +15921,136 @@ mod tests {
         let mut manual = CtuWalker::begin_slice(&layout, &sps, &pps, &left, 0, &[0; 8]).unwrap();
         manual.set_alf_decode(cfg).unwrap();
         assert!(manual.bind_alf_slots([(7, &positive)]).is_err());
+    }
+
+    #[test]
+    fn rectangular_alf_reuses_picture_owners_for_ordered_ids_and_cc_counts() {
+        use crate::alf::{AlfCtb, RectangularAlf};
+        use crate::aps::{ALF_LUMA_NUM_COEFF, ApsParamsType, NUM_ALF_FILTERS};
+        use crate::tile_scan::TileScan;
+        // Two one-column tiles. The second CTU of each slice is on
+        // the next picture row, not the next raster address.
+        let sps = dummy_sps(0, 64, 64);
+        let mut pps = dummy_pps(64, 64, false);
+        pps.pps_single_slice_per_subpic_flag = false;
+        pps.partition = Some(PicPartition {
+            col_width_ctbs: vec![1, 1],
+            row_height_ctbs: vec![2],
+            num_tiles_in_pic: 2,
+            num_slices_in_pic: 2,
+            slice_top_left_tile_idx: vec![0, 1],
+            slice_width_in_tiles: vec![1; 2],
+            slice_height_in_tiles: vec![1; 2],
+            slice_height_in_ctus: vec![2; 2],
+            slice_ctb_row_offset_in_tile: vec![0; 2],
+            ..Default::default()
+        });
+        let scan = TileScan::derive(&sps, &pps).unwrap();
+        let headers = [0, 1].map(|i| StatefulSliceHeader {
+            sh_slice_address: i,
+            pic_level_slice_idx: i,
+            sh_alf_enabled_flag: true,
+            sh_alf_cc_cb_enabled_flag: true,
+            sh_alf_cc_cb_aps_id: if i == 0 { 7 } else { 6 },
+            sh_num_alf_aps_ids_luma: 2,
+            sh_alf_aps_id_luma: if i == 0 { vec![7, 6] } else { vec![6, 7] },
+            ..intra_slice_header()
+        });
+        let sets = [6, 7].map(|id| AdaptationParameterSet {
+            aps_params_type: ApsParamsType::Alf,
+            aps_adaptation_parameter_set_id: id,
+            aps_chroma_present_flag: true,
+            alf_data: Some(AlfApsData {
+                alf_luma_filter_signal_flag: true,
+                luma_coeff: vec![
+                    [if id == 7 { 1 } else { -1 }; ALF_LUMA_NUM_COEFF];
+                    NUM_ALF_FILTERS
+                ],
+                luma_clip_idx: vec![[0; ALF_LUMA_NUM_COEFF]; NUM_ALF_FILTERS],
+                alf_cc_cb_filter_signal_flag: true,
+                cc_cb_coeff: vec![
+                    [0, if id == 7 { 16 } else { -16 }, 0, 0, 0, 0, 0];
+                    if id == 7 { 1 } else { 2 }
+                ],
+                ..Default::default()
+            }),
+            lmcs_data: None,
+            scaling_data: None,
+            payload: vec![],
+        });
+        let binding = RectangularAlf::try_new(&sps, &scan, &headers, &sets).unwrap();
+        assert_eq!(
+            [0, 1].map(|i| binding
+                .syntax(i)
+                .unwrap()
+                .unwrap()
+                .alf_cc_cb_filters_signalled_minus1),
+            [0, 1]
+        );
+        assert!(binding.syntax(2).is_err());
+        let mut grid = AlfPicture::empty(2, 2);
+        let mut frame = PictureBuffer::yuv420_filled(64, 64, 100);
+        for y in 0..2 {
+            for x in 0..2 {
+                grid.set(
+                    x,
+                    y,
+                    AlfCtb {
+                        luma_on: true,
+                        luma_filt_set_idx: 16 + y as u8,
+                        cc_cb_idc: x as u8 + 1,
+                        ..Default::default()
+                    },
+                );
+                let col = 15 + x as usize * 32;
+                for row in [0, 12] {
+                    frame.luma.samples[(32 * y as usize + row) * 64 + col] = 132;
+                }
+            }
+        }
+        let mut repeated = scan.clone();
+        repeated.ctb_addr_in_slice[0][1] = repeated.ctb_addr_in_slice[0][0];
+        assert!(RectangularAlf::try_new(&sps, &repeated, &headers, &sets).is_err());
+        let mut missing = scan.clone();
+        missing.ctb_addr_in_slice[1].pop();
+        assert!(RectangularAlf::try_new(&sps, &missing, &headers, &sets).is_err());
+        let mut bad_scan = scan.clone();
+        bad_scan.ctb_to_slice_idx[2] = 1;
+        assert!(RectangularAlf::try_new(&sps, &bad_scan, &headers, &sets).is_err());
+        assert!(RectangularAlf::try_new(&sps, &scan, &headers, &sets[..1]).is_err());
+        let mut swapped = headers.clone();
+        swapped.swap(0, 1);
+        assert!(RectangularAlf::try_new(&sps, &scan, &swapped, &sets).is_err());
+        let mut late = grid.clone();
+        late.set(
+            1,
+            1,
+            AlfCtb {
+                luma_on: true,
+                luma_filt_set_idx: 18,
+                ..Default::default()
+            },
+        );
+        assert!(binding.apply_clipped(&mut frame, &late, None).is_err());
+        assert_eq!(frame.luma.samples[12 * 64 + 15], 132);
+        assert!(
+            binding
+                .apply_clipped(&mut frame, &AlfPicture::empty(1, 2), None)
+                .is_err()
+        );
+        binding
+            .apply_clipped(&mut frame, &grid, Some((&[0, 32, 64], &[0, 64])))
+            .unwrap();
+        // Both rows switch list slot. CC-ALF still uses the component
+        // ID of each column and reads the pre-ALF luma sample.
+        assert_eq!(
+            [12, 44].map(|y| [15, 47].map(|x| frame.luma.samples[y * 64 + x])),
+            [[126, 138], [138, 126]]
+        );
+        assert_eq!(
+            [0, 16].map(|y| [8, 24].map(|x| frame.cb.samples[y * 32 + x])),
+            [[132, 124]; 2]
+        );
     }
 
     #[test]
