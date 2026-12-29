@@ -1070,33 +1070,6 @@ impl StreamDecoder {
         walker.set_ph_mmvd_fullpel_only(ph.ph_mmvd_fullpel_only_flag);
         walker.set_ph_joint_cbcr_sign(ph.ph_joint_cbcr_sign_flag);
 
-        // ALF CTU-prefix decode config (per continue_slice contract the
-        // ALF selections must agree across the picture's slices).
-        if sh0.sh_alf_enabled_flag {
-            let chroma_aps = self.alf_apss.get(&sh0.sh_alf_aps_id_chroma);
-            let cc_cb_aps = self.alf_apss.get(&sh0.sh_alf_cc_cb_aps_id);
-            let cc_cr_aps = self.alf_apss.get(&sh0.sh_alf_cc_cr_aps_id);
-            walker.set_alf_decode(AlfSyntaxConfig {
-                alf_enabled: true,
-                cb_enabled: sh0.sh_alf_cb_enabled_flag,
-                cr_enabled: sh0.sh_alf_cr_enabled_flag,
-                cc_cb_enabled: sh0.sh_alf_cc_cb_enabled_flag,
-                cc_cr_enabled: sh0.sh_alf_cc_cr_enabled_flag,
-                sh_num_alf_aps_ids_luma: sh0.sh_num_alf_aps_ids_luma,
-                alf_chroma_num_alt_filters_minus1: chroma_aps
-                    .map(|a| a.alf_chroma_num_alt_filters_minus1 as u8)
-                    .unwrap_or(0),
-                alf_cc_cb_filters_signalled_minus1: cc_cb_aps
-                    .map(|a| a.cc_cb_coeff.len().saturating_sub(1) as u8)
-                    .unwrap_or(0),
-                alf_cc_cr_filters_signalled_minus1: cc_cr_aps
-                    .map(|a| a.cc_cr_coeff.len().saturating_sub(1) as u8)
-                    .unwrap_or(0),
-                chroma_format_idc: sps.sps_chroma_format_idc as u32,
-                slice_type: sh0.sh_slice_type,
-                sh_cabac_init_flag: sh0.sh_cabac_init_flag,
-            });
-        }
         // Debug aid (shares the `H266_DBG_TB` gate): one line of
         // slice-level tool state per decoded slice for corpus triage.
         if crate::dbg_env::var_os("H266_DBG_TB").is_some() {
@@ -1175,29 +1148,32 @@ impl StreamDecoder {
             sps.bit_depth_y(),
         );
 
-        // ALF APS bindings from the last slice (continue_slice enforces
-        // cross-slice agreement); built before the slice loop so the
-        // `H266_DUMP_PARTIAL` triage dump can run the §8.8 filters too.
-        let sh_last = pic.slices.last().unwrap();
-        let luma_slots: Vec<Option<&AlfApsData>> = sh_last
+        // All active slices share one ALF binding. An inactive
+        // first or last slice omits its APS references.
+        let active = pic
+            .slices
+            .iter()
+            .find(|sh| sh.sh_alf_enabled_flag)
+            .unwrap_or(sh0);
+        let luma_slots: Vec<Option<&AlfApsData>> = active
             .sh_alf_aps_id_luma
             .iter()
             .map(|id| self.alf_apss.get(id))
             .collect();
         let binding = AlfApsBinding {
             luma_apses: &luma_slots,
-            chroma_aps: if sh_last.sh_alf_cb_enabled_flag || sh_last.sh_alf_cr_enabled_flag {
-                self.alf_apss.get(&sh_last.sh_alf_aps_id_chroma)
+            chroma_aps: if active.sh_alf_cb_enabled_flag || active.sh_alf_cr_enabled_flag {
+                self.alf_apss.get(&active.sh_alf_aps_id_chroma)
             } else {
                 None
             },
-            cc_cb_aps: if sh_last.sh_alf_cc_cb_enabled_flag {
-                self.alf_apss.get(&sh_last.sh_alf_cc_cb_aps_id)
+            cc_cb_aps: if active.sh_alf_cc_cb_enabled_flag {
+                self.alf_apss.get(&active.sh_alf_cc_cb_aps_id)
             } else {
                 None
             },
-            cc_cr_aps: if sh_last.sh_alf_cc_cr_enabled_flag {
-                self.alf_apss.get(&sh_last.sh_alf_cc_cr_aps_id)
+            cc_cr_aps: if active.sh_alf_cc_cr_enabled_flag {
+                self.alf_apss.get(&active.sh_alf_cc_cr_aps_id)
             } else {
                 None
             },
@@ -1207,6 +1183,33 @@ impl StreamDecoder {
         for (i, sh) in pic.slices.iter().enumerate() {
             if i > 0 {
                 walker.continue_slice(sh, ph.ph_qp_delta, &cabacs[i])?;
+            }
+            // §7.3.11.2. An enabled slice after a disabled one
+            // needs fresh CTB-prefix contexts and APS-derived counts.
+            if sh.sh_alf_enabled_flag {
+                let chroma_aps = self.alf_apss.get(&sh.sh_alf_aps_id_chroma);
+                let cc_cb_aps = self.alf_apss.get(&sh.sh_alf_cc_cb_aps_id);
+                let cc_cr_aps = self.alf_apss.get(&sh.sh_alf_cc_cr_aps_id);
+                walker.set_alf_decode(AlfSyntaxConfig {
+                    alf_enabled: true,
+                    cb_enabled: sh.sh_alf_cb_enabled_flag,
+                    cr_enabled: sh.sh_alf_cr_enabled_flag,
+                    cc_cb_enabled: sh.sh_alf_cc_cb_enabled_flag,
+                    cc_cr_enabled: sh.sh_alf_cc_cr_enabled_flag,
+                    sh_num_alf_aps_ids_luma: sh.sh_num_alf_aps_ids_luma,
+                    alf_chroma_num_alt_filters_minus1: chroma_aps
+                        .map(|a| a.alf_chroma_num_alt_filters_minus1 as u8)
+                        .unwrap_or(0),
+                    alf_cc_cb_filters_signalled_minus1: cc_cb_aps
+                        .map(|a| a.cc_cb_coeff.len().saturating_sub(1) as u8)
+                        .unwrap_or(0),
+                    alf_cc_cr_filters_signalled_minus1: cc_cr_aps
+                        .map(|a| a.cc_cr_coeff.len().saturating_sub(1) as u8)
+                        .unwrap_or(0),
+                    chroma_format_idc: sps.sps_chroma_format_idc as u32,
+                    slice_type: sh.sh_slice_type,
+                    sh_cabac_init_flag: sh.sh_cabac_init_flag,
+                });
             }
             // §7.4.8 (123–124, 133–134). Each slice selects its own
             // quantization-group limits from the shared picture header.
@@ -1346,9 +1349,7 @@ impl StreamDecoder {
             }
         }
 
-        // §8.8 in-loop filters (ALF APS bindings from the last slice —
-        // continue_slice enforces cross-slice agreement); built above
-        // the slice loop so a partial-picture dump can filter too.
+        // §8.8. The binding is also used by the partial-picture dump.
         // `H266_DBG_NO_LF` (debug aid): skip the §8.8 in-loop filter
         // stack so the raw reconstruction can be diffed sample-level
         // against an oracle away from filtered edges.

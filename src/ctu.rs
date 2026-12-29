@@ -780,9 +780,9 @@ impl SliceFilterMap<'_> {
         self.headers.get(id as usize).copied()
     }
 
-    /// §8.8.4.2 tests only the current subpicture. A subpicture
-    /// boundary is also a slice boundary.
-    pub(crate) fn sao_across_subpics(&self, sh: &StatefulSliceHeader) -> bool {
+    /// §§8.8.4.2 and 8.8.5.5 test only the current subpicture.
+    /// A subpicture boundary is also a slice boundary.
+    pub(crate) fn filter_across_subpics(&self, sh: &StatefulSliceHeader) -> bool {
         self.across_slices
             && self
                 .sps
@@ -1182,9 +1182,12 @@ pub struct CtuWalker<'a, 'b> {
     /// `pps_loop_filter_across_slices_enabled_flag == 0` boundary
     /// derivation.
     slice_ctb_id: Vec<u16>,
-    /// §§8.8.2–4 use the header of the slice that owns each CTB.
+    /// §§8.8.2–5 use the header of the slice that owns each CTB.
     /// Index by `slice_ctb_id` without copying any CABAC payload.
     slice_headers: Vec<&'a StatefulSliceHeader>,
+    /// One APS binding for the picture. Save the first active slice
+    /// even when one or more later slices turn ALF off.
+    alf_header: Option<&'a StatefulSliceHeader>,
     /// §7.4.3.4 / §7.4.3.7 `VirtualBoundaryPosX[ ]` / `VirtualBoundaryPosY[ ]`
     /// (luma samples) when `VirtualBoundariesPresentFlag == 1`: the
     /// §8.8.3.5 bS = 0 edges, the §8.8.4.2 edgeIdx = 0 neighbours and
@@ -1524,6 +1527,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             palette_pred: crate::palette::PalettePredictor::new(),
             // §8.8.2.2 — slice id 0 (this constructor's slice).
             slice_headers: vec![sh],
+            alf_header: sh.sh_alf_enabled_flag.then_some(sh),
             virtual_boundaries: (Vec::new(), Vec::new()),
             subpic_clip: subpic_clip_bounds(sps, layout, sh),
             slice_ctb_id: vec![
@@ -1571,9 +1575,9 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
     /// Call this before replacing either reference list. The completed
     /// slice's POCs are retained for deblocking and temporal prediction.
     ///
-    /// LMCS, deblocking and SAO use each CTB's own slice header.
-    /// ALF bindings, scaling-list use and chroma QP offsets still
-    /// need to match across the picture.
+    /// LMCS, deblocking, SAO and ALF use each CTB's own slice header.
+    /// Slices enabling ALF must share the same component switches and
+    /// APS binding. Scaling-list use and chroma QP offsets must match.
     pub fn continue_slice(
         &mut self,
         sh: &'a StatefulSliceHeader,
@@ -1581,19 +1585,25 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         cabac_payload: &'b [u8],
     ) -> Result<()> {
         let old = self.sh;
-        let filter_params_match = old.sh_alf_enabled_flag == sh.sh_alf_enabled_flag
-            && old.sh_alf_aps_id_luma == sh.sh_alf_aps_id_luma
-            && old.sh_alf_cb_enabled_flag == sh.sh_alf_cb_enabled_flag
-            && old.sh_alf_cr_enabled_flag == sh.sh_alf_cr_enabled_flag
-            && old.sh_alf_aps_id_chroma == sh.sh_alf_aps_id_chroma
-            && old.sh_alf_cc_cb_enabled_flag == sh.sh_alf_cc_cb_enabled_flag
-            && old.sh_alf_cc_cb_aps_id == sh.sh_alf_cc_cb_aps_id
-            && old.sh_alf_cc_cr_enabled_flag == sh.sh_alf_cc_cr_enabled_flag
-            && old.sh_alf_cc_cr_aps_id == sh.sh_alf_cc_cr_aps_id
-            && old.sh_explicit_scaling_list_used_flag == sh.sh_explicit_scaling_list_used_flag
-            && old.sh_cb_qp_offset == sh.sh_cb_qp_offset
-            && old.sh_cr_qp_offset == sh.sh_cr_qp_offset;
-        if !filter_params_match {
+        // §7.3.7. A disabled slice has no ALF binding to compare.
+        // Check every active slice against the same binding, including
+        // an off -> on transition after a previously active slice.
+        let same_alf = !sh.sh_alf_enabled_flag
+            || self.alf_header.is_none_or(|active| {
+                active.sh_alf_aps_id_luma == sh.sh_alf_aps_id_luma
+                    && active.sh_alf_cb_enabled_flag == sh.sh_alf_cb_enabled_flag
+                    && active.sh_alf_cr_enabled_flag == sh.sh_alf_cr_enabled_flag
+                    && active.sh_alf_aps_id_chroma == sh.sh_alf_aps_id_chroma
+                    && active.sh_alf_cc_cb_enabled_flag == sh.sh_alf_cc_cb_enabled_flag
+                    && active.sh_alf_cc_cb_aps_id == sh.sh_alf_cc_cb_aps_id
+                    && active.sh_alf_cc_cr_enabled_flag == sh.sh_alf_cc_cr_enabled_flag
+                    && active.sh_alf_cc_cr_aps_id == sh.sh_alf_cc_cr_aps_id
+            });
+        if !same_alf
+            || old.sh_explicit_scaling_list_used_flag != sh.sh_explicit_scaling_list_used_flag
+            || old.sh_cb_qp_offset != sh.sh_cb_qp_offset
+            || old.sh_cr_qp_offset != sh.sh_cr_qp_offset
+        {
             return Err(Error::unsupported(
                 "h266 CTU walker: per-slice ALF, scaling list or chroma QP changes are unsupported",
             ));
@@ -1609,6 +1619,9 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         );
         self.cur_slice_id += 1;
         self.slice_headers.push(sh);
+        if sh.sh_alf_enabled_flag {
+            self.alf_header.get_or_insert(sh);
+        }
         let slice_qp = SliceQpY::derive(self.sps, self.pps, sh, ph_qp_delta);
         self.init_type = match sh.sh_slice_type {
             SliceType::I => 0,
@@ -1632,7 +1645,12 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         self.arith = ArithDecoder::new(cabac_payload)?;
         self.leaf_ctxs = LeafCuCtxs::init_with_init_type(slice_qp.as_init_qp(), self.init_type);
         self.sao_ctxs = SaoCtxs::init(slice_qp.as_init_qp());
-        if let Some(mut cfg) = self.alf_syntax_cfg {
+        if !sh.sh_alf_enabled_flag {
+            // No §7.3.11.2 ALF bins in this slice. A later enabled
+            // slice installs its own counts via set_alf_decode.
+            self.alf_syntax_cfg = None;
+            self.alf_ctxs = None;
+        } else if let Some(mut cfg) = self.alf_syntax_cfg {
             // The APSs match, but §9.3.2.2 (1527) selects the CABAC
             // initialization table independently for each slice.
             cfg.slice_type = sh.sh_slice_type;
@@ -13926,18 +13944,18 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             slices.as_ref(),
             self.loop_filter_workers.max(1),
         );
-        // ALF (§8.8.5) — runs after SAO per §8.8.5.1. Gated on
-        // `sh_alf_enabled_flag`. Per-CTB on/off + filter selection
-        // comes from `alf_picture`, which the round-15 walker leaves
-        // at the empty default unless an integration test populates
-        // it.
+        // §8.8.5. The last slice may have turned ALF off. The CTB
+        // owner gates each write, including the separate CC-ALF pass.
+        let Some(alf) = self.alf_header else {
+            return Ok(());
+        };
         let alf_cfg = AlfConfig {
-            alf_enabled: self.sh.sh_alf_enabled_flag,
-            cb_enabled: self.sh.sh_alf_cb_enabled_flag && !crate::deblock::dbg_skip_stage("alf_c"),
-            cr_enabled: self.sh.sh_alf_cr_enabled_flag && !crate::deblock::dbg_skip_stage("alf_c"),
-            cc_cb_enabled: self.sh.sh_alf_cc_cb_enabled_flag
+            alf_enabled: true,
+            cb_enabled: alf.sh_alf_cb_enabled_flag && !crate::deblock::dbg_skip_stage("alf_c"),
+            cr_enabled: alf.sh_alf_cr_enabled_flag && !crate::deblock::dbg_skip_stage("alf_c"),
+            cc_cb_enabled: alf.sh_alf_cc_cb_enabled_flag
                 && !crate::deblock::dbg_skip_stage("ccalf"),
-            cc_cr_enabled: self.sh.sh_alf_cc_cr_enabled_flag
+            cc_cr_enabled: alf.sh_alf_cc_cr_enabled_flag
                 && !crate::deblock::dbg_skip_stage("ccalf"),
             bit_depth,
             ctb_log2_size_y: self.layout.ctb_log2_size_y,
@@ -13952,6 +13970,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
                 .as_ref()
                 .map(|(c, r)| (c.as_slice(), r.as_slice())),
             lf_region.as_ref(),
+            slices.as_ref(),
             self.loop_filter_workers.max(1),
         );
         Ok(())
@@ -15644,6 +15663,118 @@ mod tests {
             assert_eq!(pic.cb.samples[16], 80);
             assert_eq!(pic.cb.samples[20], 83);
         }
+    }
+
+    #[test]
+    fn cc_alf_uses_the_current_subpicture_and_only_enabled_owners() {
+        use crate::alf::AlfCtb;
+        use crate::aps::AlfApsData;
+        // Eq. 1515. A single nonzero tap samples x-1 in pre-ALF
+        // luma. Cb changes by (16 * 32 + 64) >> 7 = 4 on a step.
+        let aps = AlfApsData {
+            alf_cc_cb_filter_signal_flag: true,
+            cc_cb_coeff: vec![[0, 16, 0, 0, 0, 0, 0]],
+            ..Default::default()
+        };
+        let binding = AlfApsBinding {
+            cc_cb_aps: Some(&aps),
+            ..Default::default()
+        };
+        for (left, right, across, pps_open, boundary, expected) in [
+            (false, true, true, true, false, [128, 132, 132]),
+            (false, true, false, true, false, [128, 128, 132]),
+            (false, true, true, false, false, [128, 128, 132]),
+            (false, true, true, true, true, [128, 128, 132]),
+            (true, false, true, true, false, [132, 128, 128]),
+        ] {
+            let (sps, mut pps) = filter_columns(&[!across, across]);
+            pps.pps_loop_filter_across_slices_enabled_flag = pps_open;
+            let layout = CtuLayout::from_sps_pps(&sps, &pps);
+            let header = |i, enabled| StatefulSliceHeader {
+                sh_alf_enabled_flag: enabled,
+                sh_alf_cc_cb_enabled_flag: enabled,
+                curr_subpic_idx: i,
+                pic_level_slice_idx: i,
+                ..intra_slice_header()
+            };
+            let (left, right) = (header(0, left), header(1, right));
+            let mut w = CtuWalker::begin_slice(&layout, &sps, &pps, &left, 0, &[0; 8]).unwrap();
+            w.begin_reconstruction_ctu(0).unwrap();
+            w.continue_slice(&right, 0, &[0; 8]).unwrap();
+            w.begin_reconstruction_ctu(0).unwrap();
+            if boundary {
+                w.set_virtual_boundaries(vec![32], vec![]);
+            }
+            // Populate even the disabled CTB to check the owner gate.
+            let mut grid = AlfPicture::empty(2, 1);
+            for x in 0..2 {
+                grid.set(
+                    x,
+                    0,
+                    AlfCtb {
+                        cc_cb_idc: 1,
+                        ..Default::default()
+                    },
+                );
+            }
+            w.set_alf_picture(grid).unwrap();
+            let mut pic = PictureBuffer::yuv420_filled(64, 32, 100);
+            for x in [15, 31, 39] {
+                pic.luma.samples[x] = 132;
+            }
+            w.apply_in_loop_filters_with_alf(&mut pic, &binding)
+                .unwrap();
+            assert_eq!([8, 16, 20].map(|x| pic.cb.samples[x]), expected);
+        }
+    }
+
+    #[test]
+    fn alf_binding_survives_an_inactive_slice_but_cabac_does_not() {
+        let (sps, pps) = filter_columns(&[false; 3]);
+        let layout = CtuLayout::from_sps_pps(&sps, &pps);
+        let left = StatefulSliceHeader {
+            sh_alf_enabled_flag: true,
+            sh_num_alf_aps_ids_luma: 1,
+            sh_alf_aps_id_luma: vec![7],
+            ..intra_slice_header()
+        };
+        let middle = StatefulSliceHeader {
+            curr_subpic_idx: 1,
+            pic_level_slice_idx: 1,
+            ..intra_slice_header()
+        };
+        let right = StatefulSliceHeader {
+            curr_subpic_idx: 2,
+            pic_level_slice_idx: 2,
+            ..left.clone()
+        };
+        let conflict = StatefulSliceHeader {
+            sh_alf_aps_id_luma: vec![6],
+            ..right.clone()
+        };
+        let mut w = CtuWalker::begin_slice(&layout, &sps, &pps, &left, 0, &[0; 8]).unwrap();
+        w.set_alf_decode(crate::alf_syntax::AlfSyntaxConfig {
+            alf_enabled: true,
+            cb_enabled: false,
+            cr_enabled: false,
+            cc_cb_enabled: false,
+            cc_cr_enabled: false,
+            sh_num_alf_aps_ids_luma: 1,
+            alf_chroma_num_alt_filters_minus1: 0,
+            alf_cc_cb_filters_signalled_minus1: 0,
+            alf_cc_cr_filters_signalled_minus1: 0,
+            chroma_format_idc: 1,
+            slice_type: SliceType::I,
+            sh_cabac_init_flag: false,
+        });
+        w.continue_slice(&middle, 0, &[0; 8]).unwrap();
+        assert!(w.alf_syntax_cfg.is_none() && w.alf_ctxs.is_none());
+        assert!(matches!(
+            w.continue_slice(&conflict, 0, &[0; 8]),
+            Err(Error::Unsupported(_))
+        ));
+        w.continue_slice(&right, 0, &[0; 8]).unwrap();
+        assert_eq!(w.cur_slice_id, 2);
     }
 
     #[test]

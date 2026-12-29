@@ -252,7 +252,7 @@ pub(crate) fn apply_alf_regions(
     tile_bounds: Option<(&[u32], &[u32])>,
     region: Option<&LfRegionMap>,
 ) {
-    apply_alf_regions_with_workers(out, alf_pic, cfg, binding, tile_bounds, region, 1)
+    apply_alf_regions_with_workers(out, alf_pic, cfg, binding, tile_bounds, region, None, 1)
 }
 
 /// r487 — [`apply_alf_regions`] on up to `workers` threads.
@@ -270,6 +270,7 @@ pub(crate) fn apply_alf_regions_with_workers(
     binding: &AlfApsBinding<'_>,
     tile_bounds: Option<(&[u32], &[u32])>,
     region: Option<&LfRegionMap>,
+    slices: Option<&crate::ctu::SliceFilterMap<'_>>,
     workers: usize,
 ) {
     if crate::dbg_env::var_os("H266_DBG_ALF_CTB").is_some() {
@@ -310,10 +311,10 @@ pub(crate) fn apply_alf_regions_with_workers(
     // r429 — per-CTB luma / chroma fetch-clip rectangles: the picture
     // by default, the containing tile when tile_bounds is installed.
     let (luma_w_i, luma_h_i) = (out.luma.width as i32, out.luma.height as i32);
-    let regions_y = ClipRegions::new(tile_bounds, luma_w_i, luma_h_i, 1, 1).with_region(region);
+    let regions_y = ClipRegions::new(tile_bounds, luma_w_i, luma_h_i, 1, 1).views(region);
     let regions_c = ClipRegions::new(tile_bounds, luma_w_i, luma_h_i, sub_w, sub_h)
-        .with_region(region)
-        .clamp_to_plane(out.cb.width, out.cb.height);
+        .clamp_to_plane(out.cb.width, out.cb.height)
+        .views(region);
 
     let pass = AlfPass {
         alf_pic,
@@ -324,6 +325,7 @@ pub(crate) fn apply_alf_regions_with_workers(
         cr_pre: &cr_pre,
         regions_y: &regions_y,
         regions_c: &regions_c,
+        slices,
         ctb_size_y,
         sub_w,
         sub_h,
@@ -432,8 +434,9 @@ struct AlfPass<'a> {
     luma_pre: &'a [u16],
     cb_pre: &'a [u16],
     cr_pre: &'a [u16],
-    regions_y: &'a ClipRegions,
-    regions_c: &'a ClipRegions,
+    regions_y: &'a ClipViews,
+    regions_c: &'a ClipViews,
+    slices: Option<&'a crate::ctu::SliceFilterMap<'a>>,
     ctb_size_y: u32,
     sub_w: u32,
     sub_h: u32,
@@ -443,6 +446,20 @@ struct AlfPass<'a> {
 }
 
 impl AlfPass<'_> {
+    /// §8.8.5.5. Both passes use the current CTB's slice, including
+    /// for classification and the pre-ALF luma read by CC-ALF.
+    fn clips(&self, x: u32, y: u32) -> Option<(&ClipRegions, &ClipRegions)> {
+        let across = if let Some(slices) = self.slices {
+            let sh = slices.at_ctb(x, y)?;
+            if !sh.sh_alf_enabled_flag {
+                return None;
+            }
+            slices.filter_across_subpics(sh)
+        } else {
+            false
+        };
+        Some((self.regions_y.select(across), self.regions_c.select(across)))
+    }
     /// Filter the CTB rows `ctb_rows`: the §8.8.5.2 / §8.8.5.4 luma
     /// and chroma filters, then §8.8.5.7 CC-ALF on the same rows (it
     /// reads the pre-ALF luma and the chroma samples it rewrites —
@@ -458,6 +475,9 @@ impl AlfPass<'_> {
         let (ctb_size_y, sub_w, sub_h) = (self.ctb_size_y, self.sub_w, self.sub_h);
         for ry in ctb_rows.clone() {
             for rx in 0..alf_pic.pic_width_in_ctbs_y {
+                let Some((regions_y, regions_c)) = self.clips(rx, ry) else {
+                    continue;
+                };
                 let p = alf_pic.get(rx, ry);
                 if crate::dbg_env::var_os("H266_DBG_ALF_CTB").is_some() {
                     eprintln!(
@@ -477,21 +497,22 @@ impl AlfPass<'_> {
                         // §8.8.5.3 — derive the per-4×4-sub-block (filtIdx,
                         // transposeIdx) grid for this CTB. Reads come from
                         // the pre-ALF snapshot per §8.8.5.1.
-                        let cls = derive_luma_classification(
+                        let cls = derive_luma_classification_impl(
                             self.luma_pre,
                             self.luma_stride,
                             self.luma_w as i32,
                             self.luma_h as i32,
-                            self.regions_y.clone(),
+                            regions_y,
                             rx,
                             ry,
                             ctb_size_y,
                             cfg.bit_depth,
+                            true,
                         );
                         apply_alf_luma_ctb(
                             luma,
                             self.luma_pre,
-                            self.regions_y,
+                            regions_y,
                             rx,
                             ry,
                             ctb_size_y,
@@ -511,7 +532,7 @@ impl AlfPass<'_> {
                                 apply_alf_chroma_ctb(
                                     cb,
                                     self.cb_pre,
-                                    self.regions_c,
+                                    regions_c,
                                     rx,
                                     ry,
                                     ctb_size_y,
@@ -532,7 +553,7 @@ impl AlfPass<'_> {
                                 apply_alf_chroma_ctb(
                                     cr,
                                     self.cr_pre,
-                                    self.regions_c,
+                                    regions_c,
                                     rx,
                                     ry,
                                     ctb_size_y,
@@ -555,6 +576,9 @@ impl AlfPass<'_> {
         if cfg.chroma_format_idc != 0 && crate::dbg_env::var_os("H266_DBG_NO_CCALF").is_none() {
             for ry in ctb_rows {
                 for rx in 0..alf_pic.pic_width_in_ctbs_y {
+                    let Some((regions_y, _)) = self.clips(rx, ry) else {
+                        continue;
+                    };
                     let p = alf_pic.get(rx, ry);
                     if cfg.cc_cb_enabled && p.cc_cb_idc != 0 {
                         if let Some(aps) = binding.cc_cb_aps {
@@ -566,7 +590,7 @@ impl AlfPass<'_> {
                                     self.luma_stride,
                                     self.luma_w as u32,
                                     self.luma_h as u32,
-                                    self.regions_y,
+                                    regions_y,
                                     rx,
                                     ry,
                                     ctb_size_y,
@@ -588,7 +612,7 @@ impl AlfPass<'_> {
                                     self.luma_stride,
                                     self.luma_w as u32,
                                     self.luma_h as u32,
-                                    self.regions_y,
+                                    regions_y,
                                     rx,
                                     ry,
                                     ctb_size_y,
@@ -1136,7 +1160,16 @@ pub(crate) fn derive_luma_classification(
     bit_depth: u32,
 ) -> LumaClassification {
     derive_luma_classification_impl(
-        pre, stride, pw, ph, fetch_clip, rx, ry, ctb_size_y, bit_depth, true,
+        pre,
+        stride,
+        pw,
+        ph,
+        &fetch_clip.into(),
+        rx,
+        ry,
+        ctb_size_y,
+        bit_depth,
+        true,
     )
 }
 
@@ -1168,7 +1201,7 @@ fn derive_luma_classification_impl(
     stride: usize,
     _pw: i32,
     ph: i32,
-    fetch_clip: impl Into<ClipRegions>,
+    regions: &ClipRegions,
     rx: u32,
     ry: u32,
     ctb_size_y: u32,
@@ -1180,7 +1213,6 @@ fn derive_luma_classification_impl(
     let ctb = ctb_size_y as i32;
     let sub_size = (ctb_size_y as usize) >> 2;
     let mut out = LumaClassification::new(ctb_size_y);
-    let regions: ClipRegions = fetch_clip.into();
 
     // The line-buffer carve-outs activate when the spec's "boundary
     // condition" is met. For our single-slice / picture-only scaffold:
@@ -1588,6 +1620,23 @@ pub(crate) struct ClipRegions {
     region: Option<LfRegionMap>,
 }
 
+/// Reuse both fetch domains for every CTB. Tile and virtual boundaries
+/// remain in force even when the current subpicture allows crossing.
+pub(crate) struct ClipViews {
+    base: ClipRegions,
+    gated: Option<ClipRegions>,
+}
+
+impl ClipViews {
+    pub(crate) fn select(&self, across_subpics: bool) -> &ClipRegions {
+        if across_subpics {
+            &self.base
+        } else {
+            self.gated.as_ref().unwrap_or(&self.base)
+        }
+    }
+}
+
 impl From<(i32, i32, i32, i32)> for ClipRegions {
     fn from(rect: (i32, i32, i32, i32)) -> Self {
         Self {
@@ -1762,6 +1811,13 @@ impl ClipRegions {
         self.luma_w = self.luma_w.min(plane_w as i32 * self.sub_w);
         self.luma_h = self.luma_h.min(plane_h as i32 * self.sub_h);
         self
+    }
+
+    pub(crate) fn views(self, region: Option<&LfRegionMap>) -> ClipViews {
+        ClipViews {
+            gated: region.map(|r| self.clone().with_region(Some(r))),
+            base: self,
+        }
     }
 
     /// r456 — attach the CTB-granular slice / subpicture gate map.
@@ -2588,14 +2644,23 @@ mod tests {
         let row_bd = [0u32, 32, 96, h as u32];
         for bounds in [None, Some((&col_bd[..], &row_bd[..]))] {
             let mut reference = src.clone();
-            apply_alf_regions_with_workers(&mut reference, &pic, &cfg, &binding, bounds, None, 1);
+            apply_alf_regions_with_workers(
+                &mut reference,
+                &pic,
+                &cfg,
+                &binding,
+                bounds,
+                None,
+                None,
+                1,
+            );
             assert_ne!(reference.luma.samples, src.luma.samples);
             assert_ne!(reference.cb.samples, src.cb.samples);
             assert_ne!(reference.cr.samples, src.cr.samples);
             for workers in 2..=9 {
                 let mut out = src.clone();
                 apply_alf_regions_with_workers(
-                    &mut out, &pic, &cfg, &binding, bounds, None, workers,
+                    &mut out, &pic, &cfg, &binding, bounds, None, None, workers,
                 );
                 assert_eq!(
                     out.luma.samples, reference.luma.samples,
@@ -2852,16 +2917,7 @@ mod tests {
                     for rx in 0..(w as u32).div_ceil(ctb) {
                         let run = |share: bool| {
                             derive_luma_classification_impl(
-                                &pre,
-                                stride,
-                                w as i32,
-                                h as i32,
-                                regions.clone(),
-                                rx,
-                                ry,
-                                ctb,
-                                bd,
-                                share,
+                                &pre, stride, w as i32, h as i32, &regions, rx, ry, ctb, bd, share,
                             )
                         };
                         let (shared, single) = (run(true), run(false));

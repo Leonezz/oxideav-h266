@@ -421,13 +421,16 @@ pub(crate) fn apply_sao_regions(
     // neighbour reads.
     let (clip_y, clip_c) = if tile_bounds.is_some() || region.is_some() {
         (
-            Some(crate::alf::ClipRegions::new(
-                tile_bounds,
-                out.luma.width as i32,
-                out.luma.height as i32,
-                1,
-                1,
-            )),
+            Some(
+                crate::alf::ClipRegions::new(
+                    tile_bounds,
+                    out.luma.width as i32,
+                    out.luma.height as i32,
+                    1,
+                    1,
+                )
+                .views(region),
+            ),
             Some(
                 crate::alf::ClipRegions::new(
                     tile_bounds,
@@ -436,7 +439,8 @@ pub(crate) fn apply_sao_regions(
                     sub_w,
                     sub_h,
                 )
-                .clamp_to_plane(out.cb.width, out.cb.height),
+                .clamp_to_plane(out.cb.width, out.cb.height)
+                .views(region),
             ),
         )
     } else {
@@ -453,10 +457,6 @@ pub(crate) fn apply_sao_regions(
         } else {
             (ctb_size_y / sub_w, ctb_size_y / sub_h, &clip_c)
         };
-        // Share the two clip views across CTBs. Both retain the
-        // tile and virtual boundaries. Only the second also checks
-        // the CTB-granular slice/subpicture map.
-        let gated = region.and_then(|_| clip.clone().map(|c| c.with_region(region)));
         for ry in 0..sao_pic.pic_height_in_ctbs_y {
             for rx in 0..sao_pic.pic_width_in_ctbs_y {
                 let p = sao_pic.get(rx, ry);
@@ -468,7 +468,7 @@ pub(crate) fn apply_sao_regions(
                 if ctb.sao_type_idx == SaoTypeIdx::NotApplied {
                     continue;
                 }
-                let mut bounds = gated.as_ref().or(clip.as_ref());
+                let mut across = false;
                 if let Some(slices) = slices {
                     let Some(sh) = slices.at_ctb(rx, ry) else {
                         continue;
@@ -481,14 +481,12 @@ pub(crate) fn apply_sao_regions(
                     if !enabled {
                         continue;
                     }
-                    if slices.sao_across_subpics(sh) {
-                        bounds = clip.as_ref();
-                    }
+                    across = slices.filter_across_subpics(sh);
                 }
                 apply_sao_ctb(
                     plane,
                     &pre,
-                    bounds,
+                    clip.as_ref().map(|views| views.select(across)),
                     rx,
                     ry,
                     n_ctb_sw,
