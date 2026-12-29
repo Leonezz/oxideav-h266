@@ -7556,83 +7556,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             }
         }
 
-        // ---- CIIP setup ----------------------------------------------------
-        //
-        // Round-28 §8.5.6.7. Build the planar intra prediction from the
-        // *partially-reconstructed* output plane neighbours **before**
-        // running motion compensation — MC only writes inside the CU
-        // rectangle, but reading neighbour samples after-the-fact would
-        // still be safe because the neighbour rows / columns are
-        // outside the CU. Doing it up-front mirrors the spec's
-        // pre-computed `predSamplesIntra` vs `predSamplesInter`
-        // separation in eq. 998. The §8.5.6.7 weight `w` is also
-        // captured here from the `(xCb − 1, yCb − 1 + cbHeight)` /
-        // `(xCb − 1 + cbWidth, yCb − 1)` neighbour intra-coded grid.
         let ciip_active = info.inter.merge_data.ciip_flag;
-        let ciip_w_luma = if ciip_active {
-            let xcb_i = cu.cu.x as i32;
-            let ycb_i = cu.cu.y as i32;
-            let cbw_i = cu.cu.w as i32;
-            let cbh_i = cu.cu.h as i32;
-            // §8.5.6.7 — the "A" neighbour sits at (xCb − 1, yCb − 1
-            // + cbHeight) and the "B" neighbour at (xCb − 1 + cbWidth,
-            // yCb − 1). Out-of-picture neighbours register as
-            // not-intra (matching the spec's `availableX == FALSE`
-            // → `isIntraCodedNeighbourX = FALSE` branch).
-            let intra_a = self.sample_intra_at_luma(xcb_i - 1, ycb_i - 1 + cbh_i);
-            let intra_b = self.sample_intra_at_luma(xcb_i - 1 + cbw_i, ycb_i - 1);
-            ciip_intra_weight(intra_b, intra_a)
-        } else {
-            0
-        };
-        let bit_depth_ciip = self.sps.sps_bitdepth_minus8 as u32 + 8;
-        let ciip_pred_intra_luma: Vec<i16> = if ciip_active {
-            let n_w = cu.cu.w as usize;
-            let n_h = cu.cu.h as usize;
-            // §7.4.5.2 — when ciip_flag == 1 the spec sets
-            // IntraPredModeY[x][y] = INTRA_PLANAR for every sample of
-            // the CB. §8.5.6.7 invokes the §8.4.5.2.6 general intra
-            // sample prediction, so the r412 pipeline applies — PDPC
-            // included (a CIIP CB is always ≥ 8×8) — with the §6.4.4
-            // decode-order availability mask.
-            let pw = self.layout.pic_width_luma as i32;
-            let ph = self.layout.pic_height_luma as i32;
-            let avail = &self.avail_luma;
-            let (rx0, ry0, rx1, ry1, rcap) = self.region_bounds_i32();
-            let plane = &out.luma;
-            let (x0i, y0i) = (cu.cu.x as i32, cu.cu.y as i32);
-            predict_intra(
-                &IntraPredParams {
-                    mode: INTRA_PLANAR,
-                    n_tb_w: n_w,
-                    n_tb_h: n_h,
-                    n_cb_w: n_w,
-                    n_cb_h: n_h,
-                    c_idx: 0,
-                    isp_no_split: true,
-                    ref_idx: 0,
-                    bdpcm: false,
-                    bit_depth: bit_depth_ciip,
-                },
-                |dx: i32, dy: i32| -> Option<i16> {
-                    let x = x0i + dx;
-                    let y = y0i + dy;
-                    if x < 0 || y < 0 || x >= pw || y >= ph {
-                        return None;
-                    }
-                    // r429 — §6.4.4 tile / WPP region gate.
-                    if x < rx0 || y < ry0 || x >= rx1 || y >= ry1 || x >= rcap {
-                        return None;
-                    }
-                    if !avail[(y as usize) * (pw as usize) + x as usize] {
-                        return None;
-                    }
-                    plane.get(x as usize, y as usize).map(|v| v as i16)
-                },
-            )?
-        } else {
-            Vec::new()
-        };
 
         // ---- Luma MC -------------------------------------------------------
         //
@@ -7849,35 +7773,6 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             (None, None) => unreachable!(), // guarded above
         }
 
-        // ---- CIIP luma combine (§8.5.6.7 eq. 998) --------------------------
-        if ciip_active {
-            // §8.5.6.7 eq. 997 — when the slice uses LMCS the INTER
-            // part of the CIIP prediction is forward-mapped (with
-            // Clip1) BEFORE the eq. 998 weighted blend; the intra part
-            // is already in the mapped domain (its reference samples
-            // come from the mapped-domain reconstruction). This is why
-            // the §8.7.5.2 `ciip_flag == 1` arm is a pass-through: the
-            // mapping already happened here. cIdx == 0 only — the
-            // chroma inter parts blend unmapped.
-            self.lmcs_forward_map_luma_rect(
-                out,
-                cu.cu.x as usize,
-                cu.cu.y as usize,
-                cu.cu.w as usize,
-                cu.cu.h as usize,
-            );
-            apply_ciip_combine_to_plane(
-                &mut out.luma,
-                cu.cu.x as usize,
-                cu.cu.y as usize,
-                cu.cu.w as usize,
-                cu.cu.h as usize,
-                &ciip_pred_intra_luma,
-                ciip_w_luma,
-                bit_depth_ciip,
-            );
-        }
-
         // ---- Chroma MC ----------------------------------------------------
         if self.sps.sps_chroma_format_idc != 0 {
             let (sw, sh) = self.sub_wh();
@@ -7885,83 +7780,6 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             let cb_h_c = cu.cu.h / sh;
             let cb_x_c = cu.cu.x / sw;
             let cb_y_c = cu.cu.y / sh;
-            // Round-28 §8.5.6.7 — capture the planar chroma intra
-            // prediction *before* the chroma MC overwrites the CU
-            // rectangle. The §8.4.5.2.11 planar predictor is the same
-            // for chroma as for luma; for CIIP the spec forces
-            // IntraPredModeC to PLANAR (luma is also forced to PLANAR
-            // by §7.4.5.2 and the §8.4.3 chroma derivation table maps
-            // PLANAR luma → PLANAR chroma).
-            // §8.5.6.7 invocation gate (§8.5.6.1): the chroma arms
-            // run only when cbWidth / SubWidthC >= 4 — a 4-wide luma
-            // CU (2-wide chroma TB) keeps its PURE INTER chroma
-            // prediction; only luma is blended.
-            let ciip_chroma = ciip_active && cb_w_c >= 4;
-            let (ciip_pred_intra_cb, ciip_pred_intra_cr) = if ciip_chroma {
-                let n_w_c = cb_w_c as usize;
-                let n_h_c = cb_h_c as usize;
-                // §8.5.6.7 chroma intra parts run the same §8.4.5.2.6
-                // pipeline (PLANAR + PDPC) against the chroma-plane
-                // §6.4.4 decode-order availability mask.
-                let (cw, chh) = self.chroma_plane_dims();
-                let (cw, chh) = (cw as i32, chh as i32);
-                let avail = &self.avail_chroma;
-                let (x0i, y0i) = (cb_x_c as i32, cb_y_c as i32);
-                let params_c = IntraPredParams {
-                    mode: INTRA_PLANAR,
-                    n_tb_w: n_w_c,
-                    n_tb_h: n_h_c,
-                    n_cb_w: n_w_c,
-                    n_cb_h: n_h_c,
-                    c_idx: 1,
-                    isp_no_split: true,
-                    ref_idx: 0,
-                    bdpcm: false,
-                    bit_depth: bit_depth_ciip,
-                };
-                #[allow(clippy::too_many_arguments)]
-                fn fetch_c(
-                    plane: &PicturePlane,
-                    avail: &[bool],
-                    cw: i32,
-                    chh: i32,
-                    region_c: (i32, i32, i32, i32, i32),
-                    x0i: i32,
-                    y0i: i32,
-                    dx: i32,
-                    dy: i32,
-                ) -> Option<i16> {
-                    let x = x0i + dx;
-                    let y = y0i + dy;
-                    if x < 0 || y < 0 || x >= cw || y >= chh {
-                        return None;
-                    }
-                    // r429 — §6.4.4 tile / WPP region gate (chroma-
-                    // resolution bounds derived by the caller).
-                    let (rx0, ry0, rx1, ry1, rcap) = region_c;
-                    if x < rx0 || y < ry0 || x >= rx1 || y >= ry1 || x >= rcap {
-                        return None;
-                    }
-                    if !avail[(y as usize) * (cw as usize) + x as usize] {
-                        return None;
-                    }
-                    plane.get(x as usize, y as usize).map(|v| v as i16)
-                }
-                let region_c = self.region_bounds_chroma_i32();
-                let pred_cb = predict_intra(&params_c, |dx, dy| {
-                    fetch_c(&out.cb, avail, cw, chh, region_c, x0i, y0i, dx, dy)
-                })?;
-                let pred_cr = predict_intra(
-                    &IntraPredParams {
-                        c_idx: 2,
-                        ..params_c
-                    },
-                    |dx, dy| fetch_c(&out.cr, avail, cw, chh, region_c, x0i, y0i, dx, dy),
-                )?;
-                (pred_cb, pred_cr)
-            } else {
-                (Vec::new(), Vec::new())
-            };
             match (ref_pic_l0, ref_pic_l1) {
                 _ if dmvr_multi_done => {}
                 _ if wp_explicit => {
@@ -8041,37 +7859,9 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
                 }
                 (None, None) => unreachable!(),
             }
-            // ---- CIIP chroma combine (§8.5.6.7 eq. 998) -------------------
-            //
-            // Per §8.5.6.7 the chroma weight is derived from the same
-            // §8.5.6.7 A / B luma neighbours as the luma weight (the
-            // spec scales the neighbour position by SubWidthC /
-            // SubHeightC in eqs. 995 / 996, which for 4:2:0 means the
-            // chroma neighbours sit at *the same* luma-grid 4x4 cells
-            // as the luma neighbours; the intra-grid sample picked
-            // earlier therefore applies here too).
-            if ciip_chroma {
-                apply_ciip_combine_to_plane(
-                    &mut out.cb,
-                    cb_x_c as usize,
-                    cb_y_c as usize,
-                    cb_w_c as usize,
-                    cb_h_c as usize,
-                    &ciip_pred_intra_cb,
-                    ciip_w_luma,
-                    bit_depth_ciip,
-                );
-                apply_ciip_combine_to_plane(
-                    &mut out.cr,
-                    cb_x_c as usize,
-                    cb_y_c as usize,
-                    cb_w_c as usize,
-                    cb_h_c as usize,
-                    &ciip_pred_intra_cr,
-                    ciip_w_luma,
-                    bit_depth_ciip,
-                );
-            }
+        }
+        if ciip_active {
+            self.combine_ciip(cu, out)?;
         }
 
         // ---- Inter residual add (§8.5.8 + §8.7.5.1) -----------------------
@@ -8185,15 +7975,92 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         Ok(())
     }
 
-    /// Apply §§8.5.8, 8.7 to a replacement motion-compensated prediction.
+    // §§8.5.6.1 and 8.5.6.7. Planar prediction reads only the border
+    // outside this CU. Its samples, availability and modes are unchanged
+    // immediately after the original leaf, including above-right and
+    // below-left locations not yet reconstructed in coding order.
+    fn combine_ciip(&self, cu: &CtuCu, out: &mut PictureBuffer) -> Result<()> {
+        let b = &cu.cu;
+        let (x, y) = (b.x as i32, b.y as i32);
+        let weight = ciip_intra_weight(
+            self.sample_intra_at_luma(x + b.w as i32 - 1, y - 1),
+            self.sample_intra_at_luma(x - 1, y + b.h as i32 - 1),
+        );
+        let bit_depth = self.sps.bit_depth_y();
+        // Eq. 997 reshapes the inter luma once, before eq. 998.
+        // Planar already uses mapped neighbours. §8.7.5.2 then passes
+        // the combined prediction through to the residual add.
+        self.lmcs_forward_map_luma_rect(
+            out,
+            b.x as usize,
+            b.y as usize,
+            b.w as usize,
+            b.h as usize,
+        );
+        let (sw, sh) = self.sub_wh();
+        // §8.5.6.1 leaves two-sample-wide chroma predictions unchanged.
+        let components = if self.sps.sps_chroma_format_idc != 0 && b.w / sw >= 4 {
+            3
+        } else {
+            1
+        };
+        for c_idx in 0..components {
+            let plane = match c_idx {
+                0 => &mut out.luma,
+                1 => &mut out.cb,
+                _ => &mut out.cr,
+            };
+            let (sx, sy, available, region) = if c_idx == 0 {
+                (1, 1, &self.avail_luma, self.region_bounds_i32())
+            } else {
+                (sw, sh, &self.avail_chroma, self.region_bounds_chroma_i32())
+            };
+            let (x0, y0) = ((b.x / sx) as usize, (b.y / sy) as usize);
+            let (w, h) = ((b.w / sx) as usize, (b.h / sy) as usize);
+            let (rx0, ry0, rx1, ry1, cap) = region;
+            let pw = (self.layout.pic_width_luma / sx) as usize;
+            let ph = (self.layout.pic_height_luma / sy) as usize;
+            let planar = predict_intra(
+                &IntraPredParams {
+                    mode: INTRA_PLANAR,
+                    n_tb_w: w,
+                    n_tb_h: h,
+                    n_cb_w: w,
+                    n_cb_h: h,
+                    c_idx,
+                    isp_no_split: true,
+                    ref_idx: 0,
+                    bdpcm: false,
+                    bit_depth,
+                },
+                |dx, dy| {
+                    let (x, y) = (x0 as i32 + dx, y0 as i32 + dy);
+                    if x < rx0 || y < ry0 || x >= rx1 || y >= ry1 || x >= cap {
+                        return None;
+                    }
+                    let (x, y) = (x as usize, y as usize);
+                    if x >= pw || y >= ph || !available[y * pw + x] {
+                        return None;
+                    }
+                    plane.get(x, y).map(|v| v as i16)
+                },
+            )?;
+            apply_ciip_combine_to_plane(plane, x0, y0, w, h, &planar, weight, bit_depth);
+        }
+        Ok(())
+    }
+
+    /// Apply §§8.5.6.7, 8.5.8 and 8.7 to a replacement inter prediction.
     ///
     /// Use the same parsed, single-tree inter leaf and picture as in
     /// [`Self::reconstruct_leaf_cu`], immediately after that call and before
     /// decoding another CU. Replace the entire CU on every plane with
-    /// unreshaped prediction samples first. This is for external reference
-    /// resampling when the original motion field remains valid. It does
-    /// not commit motion, neighbours, QP history or filter edges again.
-    /// IBC history and CIIP cannot be repaired by replacing a prediction.
+    /// clipped, unreshaped inter samples first, including any §8.5.6.6
+    /// weighting. For CIIP leave the reconstructed borders intact and
+    /// supply only the inter part. The walker owns the Planar prediction,
+    /// LMCS and blend. This is for external reference resampling when
+    /// the original motion field remains valid. It does not commit motion,
+    /// neighbours, QP history or filter edges again. IBC is unsupported.
     /// On failure discard the picture.
     pub fn reconstruct_inter_from_prediction(
         &self,
@@ -8207,7 +8074,6 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         let valid_side = |v: u32| v.is_power_of_two() && (4..=layout.ctb_size_y).contains(&v);
         if info.pred_mode != CuPredMode::Inter
             || info.tree != TreeType::SingleTree
-            || info.inter.merge_data.ciip_flag
             || self.ibc.is_some()
             || !valid_side(b.w)
             || !valid_side(b.h)
@@ -8237,6 +8103,52 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         {
             return Err(Error::invalid("h266: incompatible inter prediction buffer"));
         }
+        // Only the original, just reconstructed CIIP leaf has an
+        // unchanged border. Verify the committed mode and rectangle.
+        let ciip = self
+            .deblock_cus
+            .last()
+            .is_some_and(|d| d.ciip && (d.x, d.y, d.w, d.h) == (b.x, b.y, b.w, b.h));
+        if info.inter.merge_data.ciip_flag != ciip {
+            return Err(Error::invalid("h266: incompatible CIIP prediction leaf"));
+        }
+        if ciip {
+            let merge = &info.inter.merge_data;
+            // §§7.3.11.7 and 7.4.12.7. The intra predictor stores
+            // reconstructed samples in i16. Reject unrepresentable input.
+            if !self.sps.tool_flags.ciip_enabled_flag
+                || !info.inter.general_merge_flag
+                || info.inter.cu_skip_flag
+                || merge.regular_merge_flag
+                || merge.merge_subblock_flag
+                || merge.mmvd_merge_flag
+                || merge.gpm_flag
+                || info.inter.non_merge.inter_affine_flag
+                || info.cu_sbt_flag
+                || b.w >= 128
+                || b.h >= 128
+                || b.w * b.h < 64
+                || self.sps.bit_depth_y() >= i16::BITS
+            {
+                return Err(Error::invalid("h266: incompatible CIIP prediction mode"));
+            }
+            let in_range = |plane: &PicturePlane, sx: u32, sy: u32| {
+                let start = (b.x / sx) as usize;
+                let end = start + (b.w / sx) as usize;
+                (b.y / sy..(b.y + b.h) / sy).all(|row| {
+                    let off = row as usize * plane.stride;
+                    plane.samples[off + start..off + end]
+                        .iter()
+                        .all(|&v| u32::from(v) < (1 << plane.bit_depth))
+                })
+            };
+            if !in_range(&out.luma, 1, 1)
+                || (self.sps.sps_chroma_format_idc != 0
+                    && (!in_range(&out.cb, sw, sh) || !in_range(&out.cr, sw, sh)))
+            {
+                return Err(Error::invalid("h266: CIIP prediction outside sample range"));
+            }
+        }
         // The ordinary decode path owns these offsets. A caller supplying
         // a replacement prediction must not address an adjacent CU.
         if !residual.inter_tus.is_empty() {
@@ -8252,6 +8164,9 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             {
                 return Err(Error::invalid("h266: incompatible inter prediction tiles"));
             }
+        }
+        if ciip {
+            self.combine_ciip(cu, out)?;
         }
         self.add_inter_cu_residual(cu, info, residual, out)
     }
@@ -19829,7 +19744,8 @@ mod tests {
         // combine by (4 − w) · 8 / 4 per sample.
         let pic_w = 64u32;
         let pic_h = 64u32;
-        let sps = dummy_sps(1, pic_w, pic_h);
+        let mut sps = dummy_sps(1, pic_w, pic_h);
+        sps.tool_flags.ciip_enabled_flag = true;
         let pps = dummy_pps(pic_w, pic_h, true);
         let mut sh = intra_slice_header();
         sh.sh_slice_type = SliceType::P;
@@ -19933,6 +19849,174 @@ mod tests {
             differs_from_unmapped,
             "eq. 997 must change the blend versus an unmapped inter part"
         );
+
+        // Replacing only the inter part must give exactly the original
+        // blend, without mapping the result a second time.
+        let original = out.clone();
+        for row in out.luma.samples.chunks_mut(stride).take(16) {
+            row[16..32].fill(40);
+        }
+        walker
+            .reconstruct_inter_from_prediction(&ccu, &info, &residual, &mut out)
+            .unwrap();
+        assert_eq!(out.luma.samples, original.luma.samples);
+        assert_eq!(out.cb.samples, original.cb.samples);
+        assert_eq!(out.cr.samples, original.cr.samples);
+
+        let mut other = ccu;
+        other.cu.x += 16;
+        let mut invalid = info;
+        invalid.x0 = other.cu.x;
+        assert!(
+            walker
+                .reconstruct_inter_from_prediction(&other, &invalid, &residual, &mut out)
+                .is_err()
+        );
+        invalid = info;
+        invalid.inter.merge_data.ciip_flag = false;
+        assert!(
+            walker
+                .reconstruct_inter_from_prediction(&ccu, &invalid, &residual, &mut out)
+                .is_err()
+        );
+        invalid = info;
+        invalid.inter.merge_data.gpm_flag = true;
+        assert!(
+            walker
+                .reconstruct_inter_from_prediction(&ccu, &invalid, &residual, &mut out)
+                .is_err()
+        );
+        out.cr.samples[8] = 256;
+        assert!(
+            walker
+                .reconstruct_inter_from_prediction(&ccu, &info, &residual, &mut out)
+                .is_err()
+        );
+        assert_eq!(out.luma.samples, original.luma.samples);
+        out.luma.samples[16] = u16::MAX;
+        assert!(
+            walker
+                .reconstruct_inter_from_prediction(&ccu, &info, &residual, &mut out)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn ciip_replacement_preserves_the_border_and_narrow_inter_chroma() {
+        // The available top and left samples are uniform. Unavailable
+        // extensions have a different value and must be substituted.
+        for (width, depth, top, left) in [
+            (4, 8, false, false),
+            (8, 10, true, false),
+            (16, 12, true, true),
+            (8, 15, false, true),
+            (8, 16, true, true),
+        ] {
+            let mut sps = dummy_sps(1, 64, 64);
+            sps.sps_bitdepth_minus8 = depth - 8;
+            sps.tool_flags.ciip_enabled_flag = true;
+            let pps = dummy_pps(64, 64, true);
+            let mut sh = intra_slice_header();
+            sh.sh_slice_type = SliceType::P;
+            let layout = CtuLayout::from_sps_pps(&sps, &pps);
+            let mut walker = CtuWalker::begin_slice(&layout, &sps, &pps, &sh, 0, &[0; 32]).unwrap();
+            let max = ((1u32 << depth) - 1).min(i16::MAX as u32) as u16;
+            let border = max / 3;
+            let mut source = PictureBuffer::yuv420_filled_bd(64, 64, 0, depth);
+            source.cb.samples.fill(0);
+            source.cr.samples.fill(max);
+            walker.set_ref_pic_list_l0(vec![ReferencePicture {
+                poc: -1,
+                frame: std::sync::Arc::new(source),
+                motion_field: None,
+            }]);
+            let cu = CtuCu {
+                ctu_addr_rs: 0,
+                cu: Cu {
+                    x: 16,
+                    y: 16,
+                    w: width,
+                    h: 16,
+                    cqt_depth: 0,
+                    mtt_depth: 0,
+                },
+            };
+            let mut info = LeafCuInfo {
+                x0: 16,
+                y0: 16,
+                cb_width: width,
+                cb_height: 16,
+                pred_mode: CuPredMode::Inter,
+                ..LeafCuInfo::default()
+            };
+            info.inter.general_merge_flag = true;
+            info.inter.merge_data.ciip_flag = true;
+            let residual = LeafCuResidual::default();
+            let mut out = PictureBuffer::yuv420_filled_bd(64, 64, max, depth);
+            for (x, y, w, h, intra) in [(16, 0, width, 16, top), (0, 16, 16, 16, left)] {
+                walker.mark_reconstructed_rect(x, y, w, h);
+                walker.write_intra_block(x, y, w, h, intra);
+                for (plane, scale) in [(&mut out.luma, 1), (&mut out.cb, 2), (&mut out.cr, 2)] {
+                    for row in y / scale..(y + h) / scale {
+                        let off = row as usize * plane.stride + (x / scale) as usize;
+                        plane.samples[off..off + (w / scale) as usize].fill(border);
+                    }
+                }
+            }
+            let weight = 1 + u32::from(top) + u32::from(left);
+            let blend = |v: u16| {
+                ((weight * u32::from(border) + (4 - weight) * u32::from(v) + 2) >> 2) as u16
+            };
+            walker
+                .reconstruct_leaf_cu(&cu, &info, &residual, &mut out)
+                .unwrap();
+            if depth == 16 {
+                assert!(
+                    walker
+                        .reconstruct_inter_from_prediction(&cu, &info, &residual, &mut out)
+                        .is_err()
+                );
+                continue;
+            }
+            assert_eq!(out.luma.get(16, 16), Some(blend(0)));
+            assert_eq!(
+                out.cb.get(8, 8),
+                Some(if width == 4 { 0 } else { blend(0) })
+            );
+            assert_eq!(
+                out.cr.get(8, 8),
+                Some(if width == 4 { max } else { blend(max) })
+            );
+            for (plane, scale, value) in [
+                (&mut out.luma, 1, max),
+                (&mut out.cb, 2, max),
+                (&mut out.cr, 2, 0),
+            ] {
+                for row in 16 / scale..32 / scale {
+                    let off = row as usize * plane.stride + 16 / scale as usize;
+                    plane.samples[off..off + (width / scale) as usize].fill(value);
+                }
+            }
+            walker
+                .reconstruct_inter_from_prediction(&cu, &info, &residual, &mut out)
+                .unwrap();
+            for (plane, scale, value) in [(&out.luma, 1, max), (&out.cb, 2, max), (&out.cr, 2, 0)] {
+                let expected = if width / scale < 4 {
+                    value
+                } else {
+                    blend(value)
+                };
+                for row in 16 / scale..32 / scale {
+                    let off = row as usize * plane.stride + 16 / scale as usize;
+                    assert_eq!(plane.samples[off - 1], border);
+                    assert!(
+                        plane.samples[off..off + (width / scale) as usize]
+                            .iter()
+                            .all(|&px| px == expected)
+                    );
+                }
+            }
+        }
     }
 
     #[test]
