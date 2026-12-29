@@ -26,10 +26,9 @@ use std::sync::Arc;
 
 use oxideav_core::{ColorSignal, Error, Result, TransferCharacteristics};
 
-use crate::aps::{AlfApsData, ApsParamsType, parse_aps};
+use crate::aps::{AdaptationParameterSet, ApsParamsType, parse_aps};
 use crate::ctu::{CtuLayout, CtuWalker};
 use crate::inter::{ExplicitWpTables, MotionField, ReferencePicture};
-use crate::lmcs::LmcsData;
 use crate::nal::{NalHeader, NalUnitType, extract_rbsp, iter_annex_b};
 use crate::picture_hash::PictureHashStatus;
 use crate::picture_header::{PictureHeader, parse_picture_header, parse_picture_header_stateful};
@@ -38,7 +37,6 @@ use crate::reconstruct::PictureBuffer;
 use crate::ref_pic_list::{
     BuiltRefPicEntry, HeaderRefPicList, RefPicKind, RefPicListInputs, build_ref_pic_list,
 };
-use crate::scaling_list::ScalingListData;
 use crate::sei_payload::{
     ContentLightLevelInfo, MasteringDisplayColourVolume, SeiPayload, parse_sei_payload,
 };
@@ -135,9 +133,102 @@ fn ref_geometry(pps: &PicParameterSet) -> [i64; 6] {
     ]
 }
 
+/// §7.4.3.6. Slots are shared by prefix and suffix NALs but separate
+/// for ALF (8), LMCS (4) and scaling lists (8). Keep the intact RBSP
+/// only while checking repetitions in the current picture unit.
+struct ApsSlot {
+    header: NalHeader,
+    set: AdaptationParameterSet,
+}
+
+impl ApsSlot {
+    fn same_slot(&self, other: &Self) -> bool {
+        self.set.aps_params_type == other.set.aps_params_type
+            && self.set.aps_adaptation_parameter_set_id == other.set.aps_adaptation_parameter_set_id
+    }
+
+    fn prefix(&self) -> bool {
+        self.header.nal_unit_type == NalUnitType::PrefixApsNut
+    }
+}
+
+/// Implementation limit on retained RBSPs for duplicate detection.
+/// Active slots retain only the parsed parameter data.
+const MAX_PENDING_APS_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Default)]
+struct ApsPool {
+    active: Vec<ApsSlot>,
+    pending: Vec<ApsSlot>,
+}
+
+impl ApsPool {
+    fn stage(&mut self, header: NalHeader, rbsp: &[u8]) -> Result<()> {
+        if rbsp.len() > MAX_PENDING_APS_BYTES {
+            return Err(Error::resource_exhausted(
+                "h266 stream: APS byte budget exceeded",
+            ));
+        }
+        let set = parse_aps(rbsp)?;
+        if matches!(set.aps_params_type, ApsParamsType::Reserved(_)) {
+            return Ok(());
+        }
+        let next = ApsSlot { header, set };
+        if let Some(prev) = self
+            .pending
+            .iter()
+            .find(|p| p.prefix() == next.prefix() && p.same_slot(&next))
+        {
+            if prev.set.payload != next.set.payload
+                || prev.header.nuh_layer_id != header.nuh_layer_id
+                || prev.header.temporal_id() != header.temporal_id()
+            {
+                return Err(Error::invalid(
+                    "h266 stream: conflicting APSs in picture unit",
+                ));
+            }
+        } else {
+            let held: usize = self.pending.iter().map(|p| p.set.payload.len()).sum();
+            if held > MAX_PENDING_APS_BYTES - rbsp.len() {
+                return Err(Error::resource_exhausted(
+                    "h266 stream: APS byte budget exceeded",
+                ));
+            }
+            self.pending.push(next);
+        }
+        Ok(())
+    }
+
+    /// A new prefix shadows the old slot even if its TemporalId
+    /// disallows use. No suffix of this picture is visible yet.
+    fn visible(&self, layer: u8, tid: u8) -> impl Iterator<Item = &AdaptationParameterSet> + Clone {
+        let prefix = self.pending.iter().filter(|p| p.prefix());
+        let retained = self
+            .active
+            .iter()
+            .filter(move |old| !self.pending.iter().any(|p| p.prefix() && p.same_slot(old)));
+        prefix
+            .chain(retained)
+            .filter(move |p| p.header.nuh_layer_id == layer && p.header.temporal_id() <= tid)
+            .map(|p| &p.set)
+    }
+
+    fn commit(&mut self) {
+        for mut update in self.pending.drain(..) {
+            update.set.payload = Vec::new();
+            if let Some(slot) = self.active.iter_mut().find(|s| s.same_slot(&update)) {
+                *slot = update;
+            } else {
+                self.active.push(update);
+            }
+        }
+    }
+}
+
 /// One picture's NAL bundle while its slices are being collected.
 struct PictureUnit {
     nal_type: NalUnitType,
+    layer_id: u8,
     temporal_id: u8,
     ph: PictureHeader,
     /// Parsed slice headers in decode order.
@@ -165,9 +256,7 @@ pub struct StreamDecoder {
     /// leaves the derived layouts in place.
     sps_bytes: HashMap<u8, Vec<u8>>,
     pps_bytes: HashMap<u8, Vec<u8>>,
-    alf_apss: HashMap<u8, AlfApsData>,
-    lmcs_apss: HashMap<u8, LmcsData>,
-    sl_apss: HashMap<u8, ScalingListData>,
+    aps: ApsPool,
     dpb: Vec<DpbEntry>,
     /// (PicOrderCntLsb, PicOrderCntMsb) of `prevTid0Pic` (§8.3.1).
     prev_tid0: Option<(u32, i32)>,
@@ -404,9 +493,10 @@ impl StreamDecoder {
     pub fn reset_pictures(&mut self) {
         self.dpb.clear();
         self.prev_tid0 = None;
-        self.pending_ph = None;
-        self.cur = None;
-        self.pending_sei.clear();
+        if self.cur.is_none() && self.pending_ph.is_none() {
+            self.aps.commit();
+        }
+        self.discard_pending_picture();
         self.clvss_pending = true;
         self.discard_rasl = false;
         self.started = false;
@@ -443,10 +533,34 @@ impl StreamDecoder {
     /// access unit / packet, before a flush, and whenever the caller
     /// knows no further slice of the current picture will arrive.
     pub fn finish_picture(&mut self, sink: &mut dyn FnMut(DecodedPicture)) -> Result<()> {
-        if let Some(pic) = self.cur.take() {
-            self.decode_picture(pic, sink)?;
+        if let Some(pic) = self.cur.take()
+            && let Err(error) = self.decode_picture(pic, sink)
+        {
+            self.discard_pending_picture();
+            return Err(error);
+        }
+        // The explicit end of a header-only configuration record
+        // also activates its parameter sets (including across a seek).
+        if self.pending_ph.is_none() {
+            self.aps.commit();
         }
         Ok(())
+    }
+
+    /// Delimit a picture only after its first VCL NAL. Consecutive
+    /// prefixes, including those following a PH, belong to one PU.
+    fn finish_current(&mut self, sink: &mut dyn FnMut(DecodedPicture)) -> Result<()> {
+        if self.cur.is_some() {
+            self.finish_picture(sink)?;
+        }
+        Ok(())
+    }
+
+    fn discard_pending_picture(&mut self) {
+        self.pending_ph = None;
+        self.cur = None;
+        self.pending_sei.clear();
+        self.aps.pending.clear();
     }
 
     /// r477 — push one NAL unit (`raw` = the 2-byte NAL header plus the
@@ -456,17 +570,37 @@ impl StreamDecoder {
     /// `sink`), further slices join it, EOS / EOB end the CVS. The
     /// picture a packet ends with is NOT decoded here —
     /// [`Self::finish_picture`] does that — so a picture may span
-    /// several pushes.
+    /// several pushes. On error the incomplete picture and its staged
+    /// APS updates are discarded. Earlier completed pictures stay valid.
     pub fn push_nal(&mut self, raw: &[u8], sink: &mut dyn FnMut(DecodedPicture)) -> Result<()> {
+        let result = self.collect_nal(raw, sink);
+        if result.is_err() {
+            self.discard_pending_picture();
+        }
+        result
+    }
+
+    fn collect_nal(&mut self, raw: &[u8], sink: &mut dyn FnMut(DecodedPicture)) -> Result<()> {
         let header = NalHeader::parse(raw)?;
         let payload = &raw[2..];
         let t = header.nal_unit_type;
+        // §7.4.2.4.4: one standalone PH at most, after SPS and PPS.
+        if self.pending_ph.is_some()
+            && matches!(
+                t,
+                NalUnitType::SpsNut | NalUnitType::PpsNut | NalUnitType::PhNut
+            )
+        {
+            return Err(Error::invalid(
+                "h266 stream: parameter set or duplicate PH after PH",
+            ));
+        }
         match t {
             NalUnitType::SpsNut | NalUnitType::PpsNut | NalUnitType::PrefixApsNut => {
                 // A prefix non-VCL NAL opens a new access unit —
                 // finish the picture in flight before the pools
                 // change under it.
-                self.finish_picture(sink)?;
+                self.finish_current(sink)?;
                 let rbsp = extract_rbsp(payload);
                 match t {
                     NalUnitType::SpsNut => {
@@ -497,32 +631,40 @@ impl StreamDecoder {
                         }
                         self.ppss.insert(id, pps);
                     }
-                    _ => self.stash_aps(&rbsp)?,
+                    _ => self.aps.stage(header, &rbsp)?,
                 }
             }
             NalUnitType::SuffixApsNut => {
-                self.finish_picture(sink)?;
-                let rbsp = extract_rbsp(payload);
-                self.stash_aps(&rbsp)?;
+                // §7.4.2.4.4. Keep accepting this PU's suffix SEIs,
+                // including decoded picture hashes, after its suffix APS.
+                if self.cur.is_none() {
+                    return Err(Error::invalid("h266 stream: suffix APS before any slice"));
+                }
+                self.aps.stage(header, &extract_rbsp(payload))?;
             }
             NalUnitType::PhNut => {
-                self.finish_picture(sink)?;
+                self.finish_current(sink)?;
                 let rbsp = extract_rbsp(payload);
                 let lead = parse_picture_header(&rbsp)?;
                 let (sps, pps) = self.resolve_ps(lead.ph_pic_parameter_set_id)?;
                 self.pending_ph = Some(parse_picture_header_stateful(&rbsp, sps, pps)?);
             }
             NalUnitType::EosNut | NalUnitType::EobNut => {
-                self.finish_picture(sink)?;
+                self.finish_current(sink)?;
                 self.clvss_pending = true;
             }
             _ if t.is_vcl() => {
                 let rbsp = extract_rbsp(payload);
-                let temporal_id = header.nuh_temporal_id_plus1.saturating_sub(1);
+                let temporal_id = header.temporal_id();
                 // Peek the first bit: PH-in-SH starts a new picture.
                 let ph_in_sh = rbsp.first().map(|b| b & 0x80 != 0).unwrap_or(false);
                 if ph_in_sh {
-                    self.finish_picture(sink)?;
+                    if self.pending_ph.is_some() {
+                        return Err(Error::invalid(
+                            "h266 stream: embedded PH after standalone PH",
+                        ));
+                    }
+                    self.finish_current(sink)?;
                     let lead = crate::slice_header::parse_slice_header(&rbsp)?;
                     let pps_id = lead
                         .embedded_picture_header
@@ -545,6 +687,7 @@ impl StreamDecoder {
                         .ok_or_else(|| Error::invalid("h266 stream: embedded PH missing"))?;
                     self.cur = Some(PictureUnit {
                         nal_type: t,
+                        layer_id: header.nuh_layer_id,
                         temporal_id,
                         ph,
                         slices: vec![sh],
@@ -552,10 +695,11 @@ impl StreamDecoder {
                     });
                 } else if let Some(ph) = self.pending_ph.take() {
                     // Separate PH: the pending PhNut opens a new picture.
-                    self.finish_picture(sink)?;
+                    self.finish_current(sink)?;
                     let sh = self.parse_slice_with_ph(&rbsp, &ph, t)?;
                     self.cur = Some(PictureUnit {
                         nal_type: t,
+                        layer_id: header.nuh_layer_id,
                         temporal_id,
                         ph,
                         slices: vec![sh],
@@ -563,9 +707,19 @@ impl StreamDecoder {
                     });
                 } else {
                     // …or this slice continues the current picture.
-                    let ph = self.cur.as_ref().map(|pic| pic.ph.clone()).ok_or_else(|| {
+                    let current = self.cur.as_ref().ok_or_else(|| {
                         Error::invalid("h266 stream: VCL NAL before any picture header")
                     })?;
+                    if self.aps.pending.iter().any(|p| !p.prefix()) {
+                        return Err(Error::invalid("h266 stream: slice after suffix APS"));
+                    }
+                    if current.layer_id != header.nuh_layer_id || current.temporal_id != temporal_id
+                    {
+                        return Err(Error::invalid(
+                            "h266 stream: slice layer or temporal ID changed",
+                        ));
+                    }
+                    let ph = current.ph.clone();
                     let sh = self.parse_slice_with_ph(&rbsp, &ph, t)?;
                     if let Some(pic) = self.cur.as_mut() {
                         pic.slices.push(sh);
@@ -576,7 +730,7 @@ impl StreamDecoder {
                 // A prefix SEI NAL unit precedes the first VCL NAL
                 // unit of its picture unit: the picture in flight is
                 // complete.
-                self.finish_picture(sink)?;
+                self.finish_current(sink)?;
                 let rbsp = extract_rbsp(payload);
                 let mut pending = std::mem::take(&mut self.pending_sei);
                 self.collect_sei(&rbsp, false, &mut pending);
@@ -592,30 +746,6 @@ impl StreamDecoder {
                 }
             }
             _ => {} // AUD / filler / reserved — no decode state.
-        }
-        Ok(())
-    }
-
-    fn stash_aps(&mut self, rbsp: &[u8]) -> Result<()> {
-        let aps = parse_aps(rbsp)?;
-        match aps.aps_params_type {
-            ApsParamsType::Alf => {
-                if let Some(d) = aps.alf_data {
-                    self.alf_apss.insert(aps.aps_adaptation_parameter_set_id, d);
-                }
-            }
-            ApsParamsType::Lmcs => {
-                if let Some(d) = aps.lmcs_data {
-                    self.lmcs_apss
-                        .insert(aps.aps_adaptation_parameter_set_id, d);
-                }
-            }
-            ApsParamsType::Scaling => {
-                if let Some(d) = aps.scaling_data {
-                    self.sl_apss.insert(aps.aps_adaptation_parameter_set_id, d);
-                }
-            }
-            ApsParamsType::Reserved(_) => {}
         }
         Ok(())
     }
@@ -739,7 +869,7 @@ impl StreamDecoder {
     /// §8.3.2 — resolve one list against the DPB into walker-ready
     /// reference pictures. `active` truncates to `NumRefIdxActive`.
     fn resolve_list(
-        &self,
+        dpb: &[DpbEntry],
         built: &[BuiltRefPicEntry],
         active: usize,
         geometry: [i64; 6],
@@ -747,8 +877,7 @@ impl StreamDecoder {
         let mut out = Vec::new();
         for entry in built.iter().take(active) {
             let found = match entry.kind {
-                RefPicKind::ShortTerm | RefPicKind::LongTerm => self
-                    .dpb
+                RefPicKind::ShortTerm | RefPicKind::LongTerm => dpb
                     .iter()
                     .find(|d| !entry.is_poc_lsb_only && d.poc == entry.poc),
                 RefPicKind::InterLayer => {
@@ -761,7 +890,7 @@ impl StreamDecoder {
                 Error::invalid(format!(
                     "h266 stream: reference POC {} not in DPB (have {:?})",
                     entry.poc,
-                    self.dpb.iter().map(|d| d.poc).collect::<Vec<_>>()
+                    dpb.iter().map(|d| d.poc).collect::<Vec<_>>()
                 ))
             })?;
             // §8.3.2 / §8.5.6.3.1 — a reference coded at another size
@@ -824,7 +953,6 @@ impl StreamDecoder {
         let sps = sps.clone();
         let pps = pps.clone();
         check_pps_against_sps(&sps, &pps)?;
-        self.last_output_info = Some(OutputInfo::from_sps(&sps));
 
         // §7.4.3.4 / §7.4.3.7 eq. 77 — VirtualBoundariesPresentFlag and
         // the VirtualBoundaryPosX / Y arrays (units of 8 luma samples).
@@ -854,20 +982,15 @@ impl StreamDecoder {
         let is_idr = matches!(pic.nal_type, NalUnitType::IdrWRadl | NalUnitType::IdrNLp);
         let is_clvss = (is_irap || pic.nal_type == NalUnitType::GdrNut)
             && (is_idr || self.clvss_pending || !self.started);
-        self.started = true;
-        if is_clvss {
-            // New CLVS: prior pictures are gone (their POC domain
-            // ends). Output ordering restarts with the new CVS index.
-            self.dpb.clear();
-            self.prev_tid0 = None;
-            self.cvs_idx += 1;
-            self.clvss_pending = false;
-            self.discard_rasl = is_irap && !is_idr; // CLVSS CRA → drop its RASLs
-            self.clvs_sei = ClvsSeiState::default();
-        } else if is_irap || pic.nal_type == NalUnitType::GdrNut {
-            self.discard_rasl = false;
-        }
-
+        // A failed random-access picture must not evict the preceding
+        // DPB or advance the CVS, POC anchor or persistent SEI state.
+        let dpb: &[DpbEntry] = if is_clvss { &[] } else { &self.dpb };
+        let mut clvs_sei = if is_clvss {
+            ClvsSeiState::default()
+        } else {
+            self.clvs_sei
+        };
+        let cvs_idx = self.cvs_idx + u32::from(is_clvss);
         let poc = self.derive_poc(&sps, ph, is_clvss, pic.nal_type, pic.temporal_id);
         let max_poc_lsb = 1i32 << (sps.sps_log2_max_pic_order_cnt_lsb_minus4 as u32 + 4);
 
@@ -881,27 +1004,26 @@ impl StreamDecoder {
         for m in &sei {
             match m {
                 SeiPayload::MasteringDisplayColourVolume(v) => {
-                    self.clvs_sei.mastering_display = Some(*v);
+                    clvs_sei.mastering_display = Some(*v);
                 }
                 SeiPayload::ContentLightLevelInfo(v) => {
-                    self.clvs_sei.content_light_level = Some(*v);
+                    clvs_sei.content_light_level = Some(*v);
                 }
                 SeiPayload::AlternativeTransferCharacteristics {
                     preferred_transfer_characteristics,
                 } => {
-                    self.clvs_sei.preferred_transfer_characteristics =
+                    clvs_sei.preferred_transfer_characteristics =
                         Some(*preferred_transfer_characteristics);
                 }
                 _ => {}
             }
         }
         let output_info = OutputInfo {
-            mastering_display: self.clvs_sei.mastering_display,
-            content_light_level: self.clvs_sei.content_light_level,
-            preferred_transfer_characteristics: self.clvs_sei.preferred_transfer_characteristics,
+            mastering_display: clvs_sei.mastering_display,
+            content_light_level: clvs_sei.content_light_level,
+            preferred_transfer_characteristics: clvs_sei.preferred_transfer_characteristics,
             ..OutputInfo::from_sps(&sps)
         };
-        self.last_output_info = Some(output_info);
 
         // §8.3.1 — prevTid0Pic update happens for the *decoded*
         // picture below (after RASL discard), before the next call.
@@ -1114,19 +1236,26 @@ impl StreamDecoder {
         // §7.4.8 — sh_lmcs_used_flag is per slice (LMCS_A_3 mixes on /
         // off slices in one picture): bind the PH-referenced payload
         // whenever ANY slice of the picture uses it.
+        let visible = self.aps.visible(pic.layer_id, pic.temporal_id);
+        let lookup = |kind, id| {
+            visible.clone().find(|aps| {
+                aps.aps_params_type == kind && aps.aps_adaptation_parameter_set_id == id
+            })
+        };
         if pic.slices.iter().any(|sh| sh.sh_lmcs_used_flag) {
-            let data = self.lmcs_apss.get(&ph.ph_lmcs_aps_id).ok_or_else(|| {
-                Error::invalid(format!(
-                    "h266 stream: LMCS APS id {} not seen",
-                    ph.ph_lmcs_aps_id
-                ))
-            })?;
+            let data = lookup(ApsParamsType::Lmcs, ph.ph_lmcs_aps_id)
+                .and_then(|aps| aps.lmcs_data.as_ref())
+                .ok_or_else(|| {
+                    Error::invalid(format!(
+                        "h266 stream: LMCS APS id {} not seen",
+                        ph.ph_lmcs_aps_id
+                    ))
+                })?;
             walker.set_lmcs(data, ph.ph_chroma_residual_scale_flag)?;
         }
         if sh0.sh_explicit_scaling_list_used_flag {
-            let data = self
-                .sl_apss
-                .get(&ph.ph_scaling_list_aps_id)
+            let data = lookup(ApsParamsType::Scaling, ph.ph_scaling_list_aps_id)
+                .and_then(|aps| aps.scaling_data.as_ref())
                 .ok_or_else(|| {
                     Error::invalid(format!(
                         "h266 stream: scaling-list APS id {} not seen",
@@ -1148,7 +1277,11 @@ impl StreamDecoder {
 
         // Bind only this picture's active slots. Each slice derives its
         // own CABAC counts and filter selections from its ordered IDs.
-        walker.bind_alf_slots(self.alf_apss.iter().map(|(&id, data)| (id, data)))?;
+        walker.bind_alf_slots(visible.filter_map(|aps| {
+            aps.alf_data
+                .as_ref()
+                .map(|data| (aps.aps_adaptation_parameter_set_id, data))
+        }))?;
         // §8.3.2 / §8.3.3. Inactive entries also affect retention.
         let mut retained = std::collections::BTreeMap::new();
         for (i, sh) in pic.slices.iter().enumerate() {
@@ -1187,8 +1320,7 @@ impl StreamDecoder {
                     continue;
                 }
                 if entry.is_poc_lsb_only {
-                    let mut matches = self
-                        .dpb
+                    let mut matches = dpb
                         .iter()
                         .filter(|d| d.poc & (max_poc_lsb - 1) == entry.poc & (max_poc_lsb - 1));
                     let Some(found) = matches.next() else {
@@ -1224,10 +1356,18 @@ impl StreamDecoder {
             }
             if sh.sh_slice_type != SliceType::I {
                 let geometry = ref_geometry(&pps);
-                let l0 =
-                    self.resolve_list(&built[0], sh.num_ref_idx_active[0] as usize, geometry)?;
-                let l1 =
-                    self.resolve_list(&built[1], sh.num_ref_idx_active[1] as usize, geometry)?;
+                let l0 = Self::resolve_list(
+                    dpb,
+                    &built[0],
+                    sh.num_ref_idx_active[0] as usize,
+                    geometry,
+                )?;
+                let l1 = Self::resolve_list(
+                    dpb,
+                    &built[1],
+                    sh.num_ref_idx_active[1] as usize,
+                    geometry,
+                )?;
                 if crate::dbg_env::var_os("H266_DBG_RPL").is_some() {
                     eprintln!(
                         "RPL poc={poc} slice={i} type={:?} nact=[{},{}] L0={:?} L1={:?} col_l0={} col_idx={}",
@@ -1293,6 +1433,8 @@ impl StreamDecoder {
             }
         }
 
+        walker.check_picture_coverage()?;
+
         // §8.8. The binding is also used by the partial-picture dump.
         // `H266_DBG_NO_LF` (debug aid): skip the §8.8 in-loop filter
         // stack so the raw reconstruction can be diffed sample-level
@@ -1310,7 +1452,7 @@ impl StreamDecoder {
                     }
                 }
             }
-            let cvs = self.cvs_idx.saturating_sub(1);
+            let cvs = cvs_idx.saturating_sub(1);
             let _ = std::fs::write(format!("{dir}/prefilter_cvs{cvs}_poc{poc}.yuv"), raw);
         }
         if crate::dbg_env::var_os("H266_DBG_NO_LF").is_none() {
@@ -1342,6 +1484,20 @@ impl StreamDecoder {
             }
         }
         drop(walker);
+
+        // All fallible reconstruction and filtering is complete.
+        self.started = true;
+        self.cvs_idx = cvs_idx;
+        self.clvs_sei = clvs_sei;
+        self.last_output_info = Some(output_info);
+        if is_clvss {
+            self.dpb.clear();
+            self.prev_tid0 = None;
+            self.clvss_pending = false;
+            self.discard_rasl = is_irap && !is_idr;
+        } else if is_irap || pic.nal_type == NalUnitType::GdrNut {
+            self.discard_rasl = false;
+        }
 
         // §8.3.3-style retention: keep only pictures the just-decoded
         // picture's RPL union still names (the spec marks everything
@@ -1541,5 +1697,211 @@ mod tests {
                 .decode_annex_b(&missing, &mut |_| panic!("incomplete APS binding"))
                 .is_err()
         );
+    }
+
+    fn suffix(raw: &[u8], slot: u8) -> Vec<u8> {
+        let mut suffix = raw.to_vec();
+        assert_eq!(suffix[1], 0x89);
+        suffix[1] = 0x91;
+        suffix[2] = slot;
+        suffix
+    }
+
+    #[test]
+    fn aps_types_have_independent_slots() {
+        use crate::encoder::BitWriter;
+        let nal = iter_annex_b(TWO_IDS).nth(2).unwrap();
+        let mut alf = extract_rbsp(nal.payload());
+        alf[0] = 2; // ALF, id 2
+        let mut bits = BitWriter::new();
+        bits.write_bits(1, 3); // LMCS
+        bits.write_bits(2, 5); // id 2
+        bits.write_bit(0); // monochrome payload
+        bits.write_ue(0); // first bin
+        bits.write_ue(0); // last bin 15
+        bits.write_ue(0); // one bit per delta
+        bits.write_bits(0, 16);
+        bits.write_bit(0); // no extension
+        bits.rbsp_trailing_bits();
+        let mut pool = ApsPool::default();
+        pool.stage(nal.header, &alf).unwrap();
+        pool.stage(nal.header, &bits.into_bytes()).unwrap();
+        assert_eq!(pool.visible(0, 0).count(), 2);
+        assert_eq!(pool.visible(1, 0).count(), 0);
+        pool.commit();
+        assert!(pool.active.iter().all(|s| s.set.payload.is_empty()));
+    }
+
+    #[test]
+    fn pending_aps_budget_is_released_on_commit_and_error() {
+        let mut dec = StreamDecoder::new();
+        let mut reject = |_: DecodedPicture| panic!("APS is not a picture");
+        let nal = iter_annex_b(TWO_IDS).nth(2).unwrap();
+        let n = extract_rbsp(nal.payload()).len();
+        let mut other = nal.raw.to_vec();
+        other[2] = 1; // distinct ALF slot
+        // Inflate only the unparsed tail. Account in RBSP bytes,
+        // excluding start codes, NAL headers and emulation prevention.
+        other.resize(other.len() + MAX_PENDING_APS_BYTES - 2 * n + 1, 0x55);
+        dec.push_nal(nal.raw, &mut reject).unwrap();
+        assert!(matches!(
+            dec.push_nal(&other, &mut reject),
+            Err(Error::ResourceExhausted(_))
+        ));
+        assert!(dec.aps.pending.is_empty());
+        dec.finish_picture(&mut reject).unwrap();
+        assert!(dec.aps.active.is_empty());
+
+        other.pop(); // exactly the cumulative limit
+        for _ in 0..2 {
+            for raw in [nal.raw, &other, &other] {
+                dec.push_nal(raw, &mut reject).unwrap();
+            }
+            assert_eq!(dec.aps.pending.len(), 2);
+            dec.finish_picture(&mut reject).unwrap();
+            assert!(dec.aps.pending.is_empty());
+            assert_eq!(dec.aps.active.len(), 2);
+            assert!(
+                dec.aps
+                    .active
+                    .iter()
+                    .all(|slot| slot.set.payload.capacity() == 0)
+            );
+        }
+    }
+
+    #[test]
+    fn suffix_aps_before_hash_takes_effect_only_in_the_next_picture() {
+        let ns: Vec<_> = iter_annex_b(TWO_IDS).map(|n| n.raw).collect();
+        let mut dec = StreamDecoder::new();
+        dec.set_verify_picture_hash(true);
+        let mut seen = Vec::new();
+        let mut sink = |pic: DecodedPicture| {
+            assert!(matches!(pic.hash_status, Some(PictureHashStatus::Match(_))));
+            seen.push((pic.cvs_idx, pic.poc));
+        };
+        // §7.4.2.4.4 permits a prefix after a standalone PH. Repeat
+        // slot 7 and signal 6 after the PH but before its first slice.
+        for i in [0, 1, 2, 4, 2, 3, 5, 6] {
+            dec.push_nal(ns[i], &mut sink).unwrap();
+        }
+        // Exchange slots by suffix. Neither change applies to the
+        // current IDR. Its original DPH still follows the suffixes.
+        dec.push_nal(&suffix(ns[2], 6), &mut sink).unwrap();
+        dec.push_nal(&suffix(ns[3], 7), &mut sink).unwrap();
+        dec.push_nal(ns[7], &mut sink).unwrap();
+        // Repeat the IDR without prefix APSs. Flip only the luma and
+        // chroma IDs and both CC IDs on the right. CABAC and DPH are
+        // unchanged. DecoderApp verifies all four output pictures.
+        dec.push_nal(ns[4], &mut sink).unwrap();
+        for (i, raw) in ns[5..7].iter().enumerate() {
+            let mut vcl = raw.to_vec();
+            vcl[3] ^= 0x21;
+            if i == 1 {
+                vcl[4] ^= 0x11;
+            }
+            dec.push_nal(&vcl, &mut sink).unwrap();
+        }
+        for &raw in &ns[7..] {
+            dec.push_nal(raw, &mut sink).unwrap();
+        }
+        dec.finish_picture(&mut sink).unwrap();
+        assert_eq!(seen, [(0, 0), (1, 0), (1, 1), (1, 2)]);
+    }
+
+    #[test]
+    fn failed_picture_discards_aps_changes_and_keeps_the_prior_dpb() {
+        let ns: Vec<_> = iter_annex_b(TWO_IDS).map(|n| n.raw).collect();
+        let mut dec = StreamDecoder::new();
+        dec.set_verify_picture_hash(true);
+        let mut seen = Vec::new();
+        let mut sink = |pic: DecodedPicture| {
+            assert!(matches!(pic.hash_status, Some(PictureHashStatus::Match(_))));
+            seen.push((pic.cvs_idx, pic.poc));
+        };
+        for &raw in &ns[..8] {
+            dec.push_nal(raw, &mut sink).unwrap();
+        }
+        dec.finish_picture(&mut sink).unwrap();
+        // Only the left slice. The bad suffix would remove the CC
+        // coefficients required by subsequent uses of slot 6.
+        for &raw in &ns[4..6] {
+            dec.push_nal(raw, &mut sink).unwrap();
+        }
+        dec.push_nal(&suffix(ns[2], 6), &mut sink).unwrap();
+        assert!(dec.finish_picture(&mut sink).is_err());
+        assert!(dec.aps.pending.is_empty());
+        // A prefix after the first slice cannot complete a partial
+        // picture or change a later slice's APS in place.
+        dec.push_nal(ns[4], &mut sink).unwrap();
+        dec.push_nal(ns[5], &mut sink).unwrap();
+        assert!(dec.push_nal(ns[3], &mut sink).is_err());
+        // A higher TemporalId must shadow the previous slot, not
+        // silently re-use the earlier, eligible APS.
+        let mut high = ns[3].to_vec();
+        high[1] += 1;
+        dec.push_nal(&high, &mut sink).unwrap();
+        for &raw in &ns[4..7] {
+            dec.push_nal(raw, &mut sink).unwrap();
+        }
+        assert!(dec.finish_picture(&mut sink).is_err());
+        // Decode the original P frames and then the original IDR
+        // without prefix updates. Both DPB and APSs must be intact.
+        for &raw in ns[8..].iter().chain(&ns[4..8]) {
+            dec.push_nal(raw, &mut sink).unwrap();
+        }
+        dec.finish_picture(&mut sink).unwrap();
+        assert_eq!(seen, [(0, 0), (0, 1), (0, 2), (1, 0)]);
+    }
+
+    #[test]
+    fn conflicting_aps_and_out_of_order_slices_cannot_commit() {
+        let ns: Vec<_> = iter_annex_b(TWO_IDS).map(|n| n.raw).collect();
+        let mut dec = StreamDecoder::new();
+        let mut reject = |_: DecodedPicture| panic!("invalid picture reached the sink");
+        for &raw in &ns[..5] {
+            dec.push_nal(raw, &mut reject).unwrap();
+        }
+        assert!(dec.push_nal(ns[4], &mut reject).is_err());
+        assert!(dec.aps.pending.is_empty());
+        let mut conflict = ns[3].to_vec();
+        conflict[2] = 7;
+        dec.push_nal(ns[2], &mut reject).unwrap();
+        assert!(dec.push_nal(&conflict, &mut reject).is_err());
+        assert!(dec.push_nal(&suffix(ns[2], 6), &mut reject).is_err());
+        for &raw in &ns[..7] {
+            dec.push_nal(raw, &mut reject).unwrap();
+        }
+        dec.push_nal(&suffix(ns[2], 6), &mut reject).unwrap();
+        assert!(dec.push_nal(&suffix(ns[3], 6), &mut reject).is_err());
+        dec.finish_picture(&mut reject).unwrap();
+        for &raw in &ns[2..6] {
+            dec.push_nal(raw, &mut reject).unwrap();
+        }
+        dec.push_nal(&suffix(ns[2], 6), &mut reject).unwrap();
+        assert!(dec.push_nal(ns[6], &mut reject).is_err());
+        assert!(dec.aps.active.is_empty());
+
+        // A header-only configuration record survives a seek, while
+        // a suffix on an abandoned picture does not.
+        for &raw in &ns[2..4] {
+            dec.push_nal(raw, &mut reject).unwrap();
+        }
+        dec.finish_picture(&mut reject).unwrap();
+        for &raw in &ns[4..7] {
+            dec.push_nal(raw, &mut reject).unwrap();
+        }
+        dec.push_nal(&suffix(ns[2], 6), &mut reject).unwrap();
+        dec.reset_pictures();
+        dec.set_verify_picture_hash(true);
+        let mut seen = 0;
+        // The PH becomes the first NAL unit, requiring a zero_byte.
+        let without_prefix = [&[0][..], &TWO_IDS[241..]].concat();
+        dec.decode_annex_b(&without_prefix, &mut |pic| {
+            assert!(matches!(pic.hash_status, Some(PictureHashStatus::Match(_))));
+            seen += 1;
+        })
+        .unwrap();
+        assert_eq!(seen, 3);
     }
 }

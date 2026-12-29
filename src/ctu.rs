@@ -13324,6 +13324,17 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         }
     }
 
+    /// §6.3.1. A completed picture must cover each CTB. Keep partial
+    /// walks available to callers reconstructing a region or a slice.
+    pub(crate) fn check_picture_coverage(&self) -> Result<()> {
+        if self.slice_ctb_id.contains(&u16::MAX) {
+            return Err(Error::invalid(
+                "h266 slice_data: picture has uncovered CTBs",
+            ));
+        }
+        Ok(())
+    }
+
     fn claim_ctu(&mut self, ctu: &CtuPos) -> Result<()> {
         let idx = (ctu.y_ctb * self.layout.pic_width_in_ctbs_y + ctu.x_ctb) as usize;
         let cell = self
