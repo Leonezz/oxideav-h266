@@ -331,8 +331,9 @@ pub fn parse_ref_pic_lists(
                 num_rpls[i],
                 sps.tool_flags.long_term_ref_pics_flag,
                 sps.tool_flags.inter_layer_prediction_enabled_flag,
-                pps.pps_weighted_pred_flag,
-                pps.pps_weighted_bipred_flag,
+                // Equation (150) uses SPS flags even for lists in a PH or SH.
+                sps.tool_flags.weighted_pred_flag,
+                sps.tool_flags.weighted_bipred_flag,
                 sps.sps_log2_max_pic_order_cnt_lsb_minus4,
             )?;
             (None, rpls)
@@ -774,6 +775,59 @@ mod tests {
     /// List 0: rpl_sps_flag = 1, rpl_idx = 1 (selecting the second SPS
     /// candidate). List 1: rpl_sps_flag = 1, rpl_idx = 0 (the single
     /// candidate, inference applies).
+    // H.266 (150): an inline list follows the SPS even if the PPS
+    // enables neither weighted prediction tool. A zero delta after
+    // entry 0 repeats a slot without consuming a sign bit.
+    #[test]
+    fn inline_strp_signs_follow_sequence_weighting_in_both_lists() {
+        use crate::bitreader::BitReader;
+        for (pred, bipred) in [(true, false), (false, true), (true, true), (false, false)] {
+            let (mut sps, pps) = synth_sps_pps();
+            sps.tool_flags.num_ref_pic_lists = [0; 2];
+            sps.tool_flags.weighted_pred_flag = pred;
+            sps.tool_flags.weighted_bipred_flag = bipred;
+            assert!(!pps.pps_weighted_pred_flag && !pps.pps_weighted_bipred_flag);
+            let mut bits = Vec::new();
+            for _ in 0..2 {
+                push_ue(&mut bits, 3);
+                push_ue(&mut bits, 0);
+                push_u(&mut bits, 1, 1); // entry 0 always has a sign
+                push_ue(&mut bits, 0);
+                if !pred && !bipred {
+                    push_u(&mut bits, 1, 1);
+                }
+                push_ue(&mut bits, 1);
+                push_u(&mut bits, 0, 1);
+            }
+            push_u(&mut bits, 0xa5, 8);
+            let bytes = pack(&bits);
+            let mut br = BitReader::new(&bytes);
+            let lists = parse_ref_pic_lists(&mut br, &sps, &pps).unwrap();
+            for list in lists {
+                let deltas: Vec<_> = list
+                    .rpls
+                    .entries
+                    .iter()
+                    .map(|entry| match entry {
+                        RefPicListEntry::ShortTerm {
+                            delta_poc_val_st, ..
+                        } => *delta_poc_val_st,
+                        other => panic!("unexpected entry {other:?}"),
+                    })
+                    .collect();
+                assert_eq!(
+                    deltas,
+                    if pred || bipred {
+                        [-1, 0, 1]
+                    } else {
+                        [-1, -1, 2]
+                    }
+                );
+            }
+            assert_eq!(br.u(8).unwrap(), 0xa5);
+        }
+    }
+
     #[test]
     fn parses_rpl_sps_flag_selection() {
         use crate::bitreader::BitReader;
