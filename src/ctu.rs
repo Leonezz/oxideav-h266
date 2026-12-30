@@ -875,9 +875,9 @@ pub struct CtuWalker<'a, 'b> {
     /// by callers via [`Self::set_ref_pic_list_l1`] before
     /// `decode_picture_into` for B-slices.
     ref_pic_list_l1: Vec<ReferencePicture>,
-    // Active slots for a single slice predicting exclusively from other
-    // layers in the same AU. Ordinary RPLs need no extra allocation.
-    inter_layer_reference_ids: Option<[Vec<u8>; 2]>,
+    // Physical layer of every active slot, in the original RPL order.
+    // Ordinary single-layer prediction needs no extra allocation.
+    reference_layer_ids: Option<[Vec<u8>; 2]>,
     /// Round-21 per-picture motion field — written by
     /// [`Self::reconstruct_leaf_cu`] for inter CUs and read back during
     /// the §8.5.2.3 spatial-merge derivation of subsequent CUs.
@@ -1471,7 +1471,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             alf_picture,
             ref_pic_list_l0: Vec::new(),
             ref_pic_list_l1: Vec::new(),
-            inter_layer_reference_ids: None,
+            reference_layer_ids: None,
             motion_field,
             dmvr_refined: Vec::new(),
             hmvp: HmvpTable::new(),
@@ -1582,9 +1582,9 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         ph_qp_delta: i32,
         cabac_payload: &'b [u8],
     ) -> Result<()> {
-        if self.inter_layer_reference_ids.is_some() {
+        if self.reference_layer_ids.is_some() {
             return Err(Error::unsupported(
-                "h266 CTU walker: multiple slices with inter-layer reference IDs",
+                "h266 CTU walker: multiple slices with reference layer IDs",
             ));
         }
         let old = self.sh;
@@ -2099,7 +2099,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
     /// the walker for another slice should replace this list after
     /// [`Self::continue_slice`] so each slice uses its own slots.
     pub fn set_ref_pic_list_l0(&mut self, list: Vec<ReferencePicture>) {
-        self.inter_layer_reference_ids = None;
+        self.reference_layer_ids = None;
         self.ref_pic_list_l0 = list;
     }
 
@@ -2109,38 +2109,46 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
     /// second §8.5.6 invocation reads from here). Mirrors
     /// [`Self::set_ref_pic_list_l0`].
     pub fn set_ref_pic_list_l1(&mut self, list: Vec<ReferencePicture>) {
-        self.inter_layer_reference_ids = None;
+        self.reference_layer_ids = None;
         self.ref_pic_list_l1 = list;
     }
 
     /// Bind the source nuh_layer_id for every active slot of a single
-    /// slice with only direct inter-layer references in the current AU.
+    /// slice. Only direct inter-layer pictures share the current POC.
     /// Call after setting both lists and the current POC, before decoding
     /// the first CU. Replacing a list or changing POC clears the binding.
     ///
     /// Equal POCs still match for spatial AMVP (§8.5.2.10). History MVPs
     /// (§8.5.2.9) and deblocking (§8.8.3.5) compare picture identity.
-    pub fn set_inter_layer_reference_ids(&mut self, l0: &[u8], l1: &[u8]) -> Result<()> {
+    pub fn set_reference_layer_ids(
+        &mut self,
+        current_layer_id: u8,
+        l0: &[u8],
+        l1: &[u8],
+    ) -> Result<()> {
         // H.266 §7.4.2.2 and §7.4.8: nuh_layer_id and NumRefIdxActive.
         const MAX_LAYER_ID: u8 = 55;
         const MAX_ACTIVE: usize = 15;
         if self.cur_slice_id != 0 {
             return Err(Error::unsupported(
-                "h266 CTU walker: multiple slices with inter-layer reference IDs",
+                "h266 CTU walker: multiple slices with reference layer IDs",
             ));
         }
         for (ids, list) in [(l0, &self.ref_pic_list_l0), (l1, &self.ref_pic_list_l1)] {
             if ids.len() != list.len()
                 || ids.len() > MAX_ACTIVE
-                || ids.iter().any(|&id| id > MAX_LAYER_ID)
-                || list.iter().any(|picture| picture.poc != self.current_poc)
+                || current_layer_id > MAX_LAYER_ID
+                || ids.iter().zip(list).any(|(&id, picture)| {
+                    id > MAX_LAYER_ID
+                        || (id != current_layer_id) != (picture.poc == self.current_poc)
+                })
             {
                 return Err(Error::invalid(
-                    "h266 CTU walker: invalid inter-layer reference binding",
+                    "h266 CTU walker: invalid reference layer binding",
                 ));
             }
         }
-        self.inter_layer_reference_ids = Some([l0.to_vec(), l1.to_vec()]);
+        self.reference_layer_ids = Some([l0.to_vec(), l1.to_vec()]);
         Ok(())
     }
 
@@ -2546,6 +2554,58 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         &self.hmvp
     }
 
+    /// Active source layers for a replacement §8.8.3.5 deblocking pass.
+    pub fn reference_layer_ids(&self) -> Option<[&[u8]; 2]> {
+        self.reference_layer_ids
+            .as_ref()
+            .map(|ids| ids.each_ref().map(Vec::as_slice))
+    }
+
+    /// §8.5.2.9 step 5 uses the same reference picture, including
+    /// its layer. §8.5.2.10 still compares only PicOrderCntVal.
+    /// Use the bound RPLs both here and for reconstructed AMVP CUs.
+    pub fn history_mvp_candidates(
+        &self,
+        list: crate::amvp::RefList,
+        ref_idx: i32,
+        amvr: crate::amvr::AmvrShift,
+        slots_remaining: usize,
+    ) -> Result<Vec<MotionVector>> {
+        use crate::amvp::{AmvpRefContext, MAX_MVP_CAND, RefList, derive_hmvp_mvp_candidates};
+        let lists = [&self.ref_pic_list_l0, &self.ref_pic_list_l1];
+        let side = usize::from(list == RefList::L1);
+        let index = ref_idx as usize;
+        let Some(target) = lists[side].get(index) else {
+            return Err(Error::invalid(
+                "h266 CTU walker: missing history MVP reference",
+            ));
+        };
+        if slots_remaining > MAX_MVP_CAND {
+            return Err(Error::invalid("h266 CTU walker: invalid history MVP count"));
+        }
+        let history_poc = |l: usize, idx: i32| {
+            let idx = idx as usize;
+            if let Some(ids) = &self.reference_layer_ids
+                && ids[l].get(idx) != Some(&ids[side][index])
+            {
+                return None;
+            }
+            lists[l].get(idx).map(|picture| picture.poc)
+        };
+        let history = AmvpRefContext {
+            list,
+            current_ref_poc: target.poc,
+            poc_of_l0_ref: &|i| history_poc(0, i),
+            poc_of_l1_ref: &|i| history_poc(1, i),
+        };
+        Ok(derive_hmvp_mvp_candidates(
+            &self.hmvp,
+            &history,
+            amvr,
+            slots_remaining,
+        ))
+    }
+
     /// Round-25 — configure the §8.5.2.11 temporal motion-vector
     /// prediction inputs. Must be called before `decode_picture_into`
     /// when the bitstream signals `ph_temporal_mvp_enabled_flag == 1`
@@ -2569,7 +2629,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         col_ref_idx: u32,
     ) {
         if self.current_poc != current_poc {
-            self.inter_layer_reference_ids = None;
+            self.reference_layer_ids = None;
         }
         self.current_poc = current_poc;
         self.ph_temporal_mvp_enabled = enabled;
@@ -8613,7 +8673,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
     ) -> Result<()> {
         use crate::amvp::{
             AmvpRefContext, RefList, SpatialMvpCandidate, build_mvp_cand_list, derive_final_mv,
-            derive_hmvp_mvp_candidates, derive_spatial_mvp_candidates, round_mv_amvr, select_mvp,
+            derive_spatial_mvp_candidates, round_mv_amvr, select_mvp,
         };
         use crate::leaf_cu::InterPredDir;
 
@@ -8716,25 +8776,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
             let n_pre_hmvp =
                 (n_after_spatial + usize::from(col.is_some() && !col_suppressed)).min(2);
             let slots_remaining = 2 - n_pre_hmvp;
-            let hmvp = if let Some(ids) = &slf.inter_layer_reference_ids {
-                // §8.5.2.9 requires the same reference picture. Filter
-                // both lists, allowing repeated slots of the same layer.
-                let target = ids[usize::from(list == RefList::L1)][ref_idx as usize];
-                let history_poc = |side: usize, idx: i32| {
-                    ids[side]
-                        .get(idx as usize)
-                        .filter(|&&id| id == target)
-                        .map(|_| current_ref_poc)
-                };
-                let history = AmvpRefContext {
-                    poc_of_l0_ref: &|idx| history_poc(0, idx),
-                    poc_of_l1_ref: &|idx| history_poc(1, idx),
-                    ..ctx
-                };
-                derive_hmvp_mvp_candidates(&slf.hmvp, &history, amvr, slots_remaining)
-            } else {
-                derive_hmvp_mvp_candidates(&slf.hmvp, &ctx, amvr, slots_remaining)
-            };
+            let hmvp = slf.history_mvp_candidates(list, ref_idx, amvr, slots_remaining)?;
             let list_lx = build_mvp_cand_list(spatial, col, &hmvp);
             let mvp = select_mvp(&list_lx, mvp_flag);
             let fin = derive_final_mv(mvp, raw_mvd, amvr);
@@ -13945,7 +13987,7 @@ impl<'a, 'b> CtuWalker<'a, 'b> {
         // unrefined MVs are what the field stores (§8.5.1 NOTE).
         let mv_grid = {
             let layer = |side: usize, index: i32| {
-                self.inter_layer_reference_ids
+                self.reference_layer_ids
                     .as_ref()
                     .and_then(|ids| ids[side].get(index as usize))
                     .copied()
@@ -14841,6 +14883,77 @@ mod tests {
     }
 
     #[test]
+    fn mixed_history_requires_the_same_layer_and_poc_on_either_list() {
+        use crate::amvp::RefList::{L0, L1};
+        use crate::amvr::AmvrShift;
+        let sps = dummy_sps(1, 64, 64);
+        let pps = dummy_pps(64, 64, true);
+        let mut sh = intra_slice_header();
+        sh.sh_slice_type = SliceType::B;
+        let layout = CtuLayout::from_sps_pps(&sps, &pps);
+        let data = [0u8; 32];
+        let mut w = CtuWalker::begin_slice(&layout, &sps, &pps, &sh, 0, &data).unwrap();
+        let frame = std::sync::Arc::new(PictureBuffer::yuv420_filled(64, 64, 0));
+        let picture = |poc| ReferencePicture {
+            poc,
+            frame: frame.clone(),
+            motion_field: None,
+        };
+        w.set_temporal_mvp(7, false, true, 0);
+        w.set_ref_pic_list_l0(vec![picture(5), picture(7), picture(7), picture(7)]);
+        w.set_ref_pic_list_l1(vec![picture(6), picture(7), picture(7)]);
+        let l0 = [3, 0, 2, 2];
+        let l1 = [3, 2, 0];
+        w.set_reference_layer_ids(3, &l0, &l1).unwrap();
+        // Reject a current-layer slot at the AU's POC, a foreign
+        // layer at a different POC and an invalid nuh_layer_id.
+        assert!(w.set_reference_layer_ids(3, &[3, 3, 2, 2], &l1).is_err());
+        assert!(w.set_reference_layer_ids(3, &l0, &[0, 2, 0]).is_err());
+        assert!(w.set_reference_layer_ids(56, &l0, &l1).is_err());
+        assert_eq!(
+            w.reference_layer_ids(),
+            Some([l0.as_slice(), l1.as_slice()])
+        );
+        let mv = |x| MotionVector::from_int_pel(x, 0);
+        for (idx, x) in [(0, 1), (1, 3)] {
+            w.hmvp.update_with(MvField {
+                available: true,
+                mode_inter: true,
+                pred_flag_l0: true,
+                pred_flag_l1: true,
+                ref_idx_l0: idx,
+                ref_idx_l1: idx,
+                mv_l0: mv(x),
+                mv_l1: mv(x + 1),
+                ..MvField::default()
+            });
+        }
+        for (list, index, expected) in [
+            (L0, 0, 1),
+            (L1, 0, 2),
+            (L0, 1, 3),
+            (L1, 2, 3),
+            (L0, 2, 4),
+            (L0, 3, 4),
+            (L1, 1, 4),
+        ] {
+            assert_eq!(
+                w.history_mvp_candidates(list, index, AmvrShift(2), 2)
+                    .unwrap(),
+                [mv(expected)]
+            );
+        }
+        assert!(w.history_mvp_candidates(L1, 3, AmvrShift(2), 1).is_err());
+        assert!(w.history_mvp_candidates(L0, -1, AmvrShift(2), 1).is_err());
+        assert!(
+            w.history_mvp_candidates(L0, 1, AmvrShift(2), usize::MAX)
+                .is_err()
+        );
+        w.set_ref_pic_list_l0(Vec::new());
+        assert!(w.reference_layer_ids().is_none());
+    }
+
+    #[test]
     fn inter_layer_amvp_distinguishes_history_from_spatial_poc_matches() {
         let sps = dummy_sps(1, 64, 64);
         let pps = dummy_pps(64, 64, true);
@@ -14895,14 +15008,14 @@ mod tests {
             w.set_ref_pic_list_l0(vec![picture.clone(); 2]);
             w.set_ref_pic_list_l1(vec![picture.clone()]);
             assert!(
-                w.set_inter_layer_reference_ids(&[layer0, 2], &[layer1])
+                w.set_reference_layer_ids(3, &[layer0, 2], &[layer1])
                     .is_err()
             );
             w.set_temporal_mvp(7, false, true, 0);
-            w.set_inter_layer_reference_ids(&[layer0, 2], &[layer1])
+            w.set_reference_layer_ids(3, &[layer0, 2], &[layer1])
                 .unwrap();
-            assert!(w.set_inter_layer_reference_ids(&[0], &[0]).is_err());
-            assert!(w.set_inter_layer_reference_ids(&[0, 2], &[56]).is_err());
+            assert!(w.set_reference_layer_ids(3, &[0], &[0]).is_err());
+            assert!(w.set_reference_layer_ids(3, &[0, 2], &[56]).is_err());
             let entry = MvField {
                 available: true,
                 mode_inter: true,
@@ -14924,16 +15037,16 @@ mod tests {
             assert_eq!(out.luma.samples[16], 16 + expected as u16);
             assert!(w.continue_slice(&sh, 0, &data).is_err());
             w.set_temporal_mvp(8, false, true, 0);
-            assert!(w.inter_layer_reference_ids.is_none());
+            assert!(w.reference_layer_ids.is_none());
             assert!(
-                w.set_inter_layer_reference_ids(&[layer0, 2], &[layer1])
+                w.set_reference_layer_ids(3, &[layer0, 2], &[layer1])
                     .is_err()
             );
             w.set_temporal_mvp(7, false, true, 0);
-            w.set_inter_layer_reference_ids(&[layer0, 2], &[layer1])
+            w.set_reference_layer_ids(3, &[layer0, 2], &[layer1])
                 .unwrap();
             w.set_ref_pic_list_l1(Vec::new());
-            assert!(w.inter_layer_reference_ids.is_none());
+            assert!(w.reference_layer_ids.is_none());
         }
     }
 
